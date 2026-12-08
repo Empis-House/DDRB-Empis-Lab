@@ -6,6 +6,8 @@ Builds the ``Universal_Structures`` DataFrame consumed by
 :class:`~world_generation.Map_Grammars_Elite.Map_Elite` from the raw level
 text files shipped in ``Super_Mario_Brothers_Maps/Processed/``.
 
+Image-to-text conversion is provided by :mod:`image_to_text`.
+
 All paths are resolved relative to this module's location so the package
 works regardless of the current working directory (local dev, Docker, etc.).
 
@@ -24,19 +26,26 @@ from typing import List, Optional
 
 import pandas as pd
 
+if __package__:
+    from . import image_to_text as _image_to_text
+else:
+    import image_to_text as _image_to_text
+
 # ---------------------------------------------------------------------------
 # Path constants – resolved once at import time so the module is CWD-agnostic
 # ---------------------------------------------------------------------------
 _MODULE_DIR: Path = Path(__file__).resolve().parent          # world_generation/
 _PROJECT_ROOT: Path = _MODULE_DIR.parent                     # repo root
-_LEVELS_DIR: Path = _PROJECT_ROOT / "Super_Mario_Brothers_Maps" / "Processed"
-_STRUCTURES_DIR: Path = _PROJECT_ROOT / "Super_Mario_Brothers_Maps" / "structures"
+_MAPS_DIR: Path = _PROJECT_ROOT / "Super_Mario_Brothers_Maps"
+_LEVELS_DIR: Path = _MAPS_DIR / "Processed"
+_STRUCTURES_DIR: Path = _MAPS_DIR / "structures"
 _DEFAULT_OUTPUT: Path = _MODULE_DIR / "Universal_Structures.txt"
 
 DEFAULT_EXAMPLE_CODES: List[str] = [
     "1-1", "1-2", "1-3", "2-1", "3-1", "3-3",
     "4-1", "4-2", "5-1", "5-3", "6-1", "6-2",
-    "6-3", "7-1", "8-1",
+    "6-3", "7-1", "8-1", "1-4", "2-4", "3-4",
+    "4-3", "5-2"
 ]
 
 ############ Limitation: ASCII is a 7-bit character set containing 128 characters.
@@ -81,8 +90,22 @@ def Hazard_Search(row, collider_ID={"E", "B"}):
 
 
 # ---------------------------------------------------------------------------
+# Image conversion
+# ---------------------------------------------------------------------------
+
+
+def process_original_levels(
+    source_dir: Optional[Path] = None,
+    overwrite: bool = False,
+) -> List[Path]:
+    """Convert PNGs using :mod:`image_to_text` into unchecked text levels."""
+    return _image_to_text.process_original_levels(source_dir, overwrite)
+
+
+# ---------------------------------------------------------------------------
 # DataFrame builders
 # ---------------------------------------------------------------------------
+
 
 def build_structures_df(
     example_codes: List[str],

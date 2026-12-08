@@ -26,7 +26,7 @@ except ImportError:  # pragma: no cover - supports direct script imports
 
 _DOMAIN_ROOT = Path(__file__).resolve().parent.parent / "Super_Mario_Brothers_Maps" / "Domains"
 _DOMAIN_NAMES = ("overworld", "underground", "athletic")
-_DOMAIN_WINDOW = (2, 2)
+_DOMAIN_WINDOW = (4, 4)
 _DOMAIN_STRIDE = (1, 1)
 _DOMAIN_SMOOTHING = 1e-6
 
@@ -119,7 +119,7 @@ variety_domains_json = {"overworld": overworld_domain_score,
 def tile_pattern_kl_diversity_between_sets(
     set_a_path,
     set_b_path,
-    window=(2, 2),
+    window=(4, 4),
     stride=(1, 1),
     smoothing=1e-6,
     recursive=True,
@@ -144,7 +144,7 @@ def tile_pattern_kl_diversity_between_domains(
     domain_a,
     domain_b,
     domain_root=Path("Super_Mario_Brothers_Maps") / "Domains",
-    window=(2, 2),
+    window=(4, 4),
     stride=(1, 1),
     smoothing=1e-6,
     recursive=True,

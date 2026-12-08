@@ -1,0 +1,14 @@
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+S-----SSSS----SSSSSSSSSSSSSSSSSSSS---SSSSSSSSSSSSSSSSSSSSSSSS?SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS-------------SSSSSSSSSSSSSSSSSSSSSSSSSSSSS-SSSSSSSSSSSSSSSSS------SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS----SS
+S-----SS------SSSSSSSSSS-------S-----SSSSSSSSSSSSSSSSSS-SS--------S-SSS-SSS------S------------------------SSSSSSSSSSSSSSSSSSSSSSSSSS----SSSSSSSSSSSSSSSS-------SSSSSSSSSSSSSSSSSS--------S------------------SS
+S-----SS------SSSSSSSSSS----E--S-----SSSSSSSSSSSSSSSSSS-SS-----E--S-SSS-SSS-E----S--------------X---------SSSSSSSSSSSSSSSSSSSSSSSSSS----SSSSSSSSSSSSSSSS-------SSSSSSSSSSSSSSSSSS-----E--S------------------SS
+S-----SS------SSSSSSSSSS----SSS------SSSSSSSSSSSSSSSSSS-----oo-SSS---SS--SS-SS-SS--Q----------------------SSSSSSSSSSSSSSSSSSSSSSSSSS----SSSSSSSSSSSSSSSS-----X-SSSSSSSSSSSSSSSSSS-Q---SSS-----Q-------------SS
+S-------------S-------------SSS------S-------------------------SSS---SS--SS-SS-SS-------------------------S-----------------------------S----------------------S----------------------SSS-------------------S-
+S-------------S-------------SSS------S----------------------SS-SSS---SS--SS-SS-SS-------------------------S-----------------------------S----------------------S----------------------SSS-------------------S-
+S--------------?oo---?------SSS-------?oooooooooo---?---o??-SS-SSS---SS-oSS-SS-SS-----------------SSSSS?---?oooooooooooooooo---?--E------?oooooooooo------------?oooo---?--E-E-E------SSS-------S------------?
+S-------X------??S-SS??S--E-SSSS-Q-X--??SSSSSSSSS-SS??S-SS-----SSSS--SS-SSS-SS-SSS-Q------X-Q-X------------??SSSSSSSSSSSSSSS-SS??SSS--S--??SSSSSSSSS----XX-X----??SSS-SS??SSSSSSS-Q---SSSS----Q--------------?
+S------XXXXX-------S---S-<>----S------------------S---S-----------S--------------S----E--EX----------------------------------S---SSS-------------------XXX------------S---SSSSSSS--------S---------E---XXX----
+S-----XXXXXXX------S---S-[]----S------------------S---S-----------S--------------S---<>-XXX----------------------------------S---SSS------------------XXXX------------S---SSSSSSS--------S--X-----<>-EXXXXX---
+S-----XXXXXX--------oooS-[]---E----------E-E-E-E---oooS----------E----E---E-----E----[]-XXX--------E-E--------E-E-E---E-E-E---oooSSS-E------E-E-E-E--XXXXX---------E---oooSSSSSSS---E---E--XX-----[]-XXXXX----
+XXXXXXXXXXX---XXXXXXXXXXXXXXXXXXXX---XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX-----XXXXXXX-XXXXXXXXXXXXXXXXXXXXXXXXXXXXX-XXXXXXXXXXXXXXXXX----X-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX---XX

@@ -19,7 +19,7 @@ import pandas as pd
 from .Map_Grammars_Elite import Map_Elite
 from .request_queue import GenerationQueueRouter, GenerationRequestContract, QueueBackpressureError
 from .lineage import record_job as _record_lineage
-from .Data_Preprocessing import load_structures_df as _load_structures_df
+from ..Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df as _load_structures_df
 from .level_formats import rows_to_tilemap, tilemap_to_rows
 from .Performance_Evaluation import (
     Performance,

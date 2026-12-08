@@ -359,9 +359,9 @@ def _load_level_tokens_from_code(level_code):
 
     if not structures_path.exists():
         try:
-            from .Data_Preprocessing import load_structures_df
+            from ..Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df
         except ImportError:
-            from Data_Preprocessing import load_structures_df
+            from Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df
         load_structures_df(output_path=structures_path)
 
     if not level_path.exists():
@@ -398,9 +398,9 @@ def _load_knowledge():
 
     if not structures_path.exists():
         try:
-            from .Data_Preprocessing import load_structures_df
+            from ..Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df
         except ImportError:
-            from Data_Preprocessing import load_structures_df
+            from Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df
         load_structures_df(output_path=structures_path)
 
     df = pd.read_csv(structures_path)

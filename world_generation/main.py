@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 # Support both package import and direct `python world_generation/main.py`
 try:
-    from .Data_Preprocessing import load_structures_df, DEFAULT_EXAMPLE_CODES
+    from ..Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df, DEFAULT_EXAMPLE_CODES
     from .Performance_Evaluation import (
         Performance,
         performance,
@@ -49,7 +49,7 @@ except ImportError:
     _pkg = Path(__file__).resolve().parent.parent
     if str(_pkg) not in sys.path:
         sys.path.insert(0, str(_pkg))
-    from world_generation.Data_Preprocessing import load_structures_df, DEFAULT_EXAMPLE_CODES
+    from Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df, DEFAULT_EXAMPLE_CODES
     from world_generation.Performance_Evaluation import (
         Performance,
         performance,
@@ -185,7 +185,7 @@ def check_imports(verbose: bool = True) -> bool:
     """Verify that all world-generation modules import and the DataFrame is reachable."""
     ok = True
     checks = [
-        ("Data_Preprocessing", load_structures_df),
+        ("data_preprocessing", load_structures_df),
         ("Performance_Evaluation.performance", performance),
         ("Performance_Evaluation.Performance", Performance),
         ("Map_Grammars_Elite.Map_Elite", Map_Elite),

@@ -77,7 +77,7 @@ class Map_Elite:
         # regardless of working directory (local dev, Docker, etc.)
         _structures_path = Path(__file__).resolve().parent / "Universal_Structures.txt"
         if not _structures_path.exists():
-            from .Data_Preprocessing import load_structures_df  # build on first use
+            from ..Super_Mario_Brothers_Maps.data_preprocessing import load_structures_df  # build on first use
             load_structures_df(output_path=_structures_path)
         self.df = pd.read_csv(_structures_path)
         self._token_to_structure = build_token_structure_lookup(self.df)
@@ -121,14 +121,18 @@ class Map_Elite:
     def get_grid_mode(self):
         return self.__grid_mode
 
+    @staticmethod
+    def __has_level(level):
+        return not (isinstance(level, str) and level == "")
+
     def get_optimal_count(self):
         if not self.__Variety_Domains:
-            return sum(1 for s in self.__Optimal_strings if s != "")
+            return sum(1 for s in self.__Optimal_strings if self.__has_level(s))
         return sum(
             1
             for values in self.__Optimal_strings.values()
             for s in values
-            if s != ""
+            if self.__has_level(s)
         )
 
     def get_current_generation(self):
@@ -279,7 +283,7 @@ class Map_Elite:
         
         if not(self.__Variety_Domains):
             for i in range(self.__N):
-                if self.__Optimal_strings[i]=="" or np.abs(self.__alphas[i]-y) < np.abs(self.__alphas[i]-self.__Opt_Values[i]):
+                if not self.__has_level(self.__Optimal_strings[i]) or np.abs(self.__alphas[i]-y) < np.abs(self.__alphas[i]-self.__Opt_Values[i]):
                     self.__Opt_Values[i] = y
                     self.__Optimal_strings[i] = Level
             return
@@ -287,7 +291,7 @@ class Map_Elite:
 
         input_tuple = self.get_nearest_label(self.apply_functions(self.__Variety_Domains, Level), self.__Opt_Values)
         for i in range(self.__N):
-            if self.__Optimal_strings[input_tuple][i]=="" or np.abs(self.__alphas[i]-y) < np.abs(self.__alphas[i]-self.__Opt_Values[input_tuple][i]):
+            if not self.__has_level(self.__Optimal_strings[input_tuple][i]) or np.abs(self.__alphas[i]-y) < np.abs(self.__alphas[i]-self.__Opt_Values[input_tuple][i]):
                 self.__Opt_Values[input_tuple][i] = y
                 self.__Optimal_strings[input_tuple][i] = Level
         return 
@@ -630,7 +634,7 @@ class Map_Elite:
     def __extract_valid_levels(self, request=None):
         indexes = self.__resolve_requested_alpha_indexes(request)
         if not self.__Variety_Domains:
-            return [self.__Optimal_strings[i] for i in indexes if self.__Optimal_strings[i] != ""]
+            return [self.__Optimal_strings[i] for i in indexes if self.__has_level(self.__Optimal_strings[i])]
 
         import itertools
         cartesian_list = list(itertools.product(*self.__Grid_points))
@@ -639,7 +643,7 @@ class Map_Elite:
         for x in cartesian_list:
             near_x = self.get_nearest_label(x, self.__Optimal_strings)
             for i in indexes:
-                if self.__Optimal_strings[near_x][i] != '':
+                if self.__has_level(self.__Optimal_strings[near_x][i]):
                     valid_levels.append(self.__Optimal_strings[near_x][i])
 
         return valid_levels
@@ -820,5 +824,35 @@ class Map_Elite:
         self.__manager_memory[agent_name]["strings"] = batch
         return chosen_strings
                 
+if __name__ == "__main__":
+    # Generate an underground level with a tile-pattern distribution unlike its domain.
+    from tile_pattern_kl import compare_level_sets_tile_pattern_kl, load_level_set
 
+    domain_path = (
+        Path(__file__).resolve().parent.parent
+        / "Super_Mario_Brothers_Maps"
+        / "Domains"
+        / "underground"
+    )
+    domain_levels = load_level_set(domain_path)
+
+    def domain_divergence(level, df):
+        candidate_grid = level_string_to_tilemap(
+            level, build_token_structure_lookup(df)
+        ).values.tolist()
+        return compare_level_sets_tile_pattern_kl(
+            domain_levels, [candidate_grid], window=(4, 4)
+        )["CoD"]
+
+    manager = Map_Elite(
+        function=domain_divergence,
+        # CoD is bounded by ln(2), so targeting 1 selects the largest divergence.
+        alphas=[0.2],
+        Variety_Domains=[],
+        Grid_points=[],
+        grid_mode="fixed"
+    )
+    manager.Generate_Mapping(example_code=["1-2","4-2"], Level_Len=200,epochs=1000)
+    best_level = manager.Report("Strings")[0]
+    manager.Display_Level(best_level, "most_different_underground",)
 

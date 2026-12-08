@@ -1,0 +1,14 @@
+--------------------------------------------------------------------------------------------------------------------------------
+XXXXXXXXXXXXXXXX------------------XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX----------XXXXXX----------------XXXXXXXXXXXXX
+XXXXXXXXXXXXXXXX-------?----------XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX----------XXXXXX----------------XXXXXXXXXXXXX
+XXXXXXXXXXXXXXXX------------------XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX-------X--XXXXXX----------------XXXXXXXXXXXXX
+----------------------------------XXXXXXXXXXXXXXXXXXXXXFXXXXXXXXXXXXXXXXXXXXXXXXXXX---------------------------------------------
+----------------E-------------E---------------------------------------------------F---X-----------------------------------------
+XXX-------------------XFX------------------------------------------------------------------------E-------------------------E----
+XXXX--------------------------------------------------------------------------------------------------ooo-----------------------
+XXXXX-------------XX-------XX--------XXXXXXXXXXXXFXXXXXXXXXXXFXXXXXXXXXXXF--------------------------------------E---------------
+XXXXXXXXXXXXXXXX----------------XX----------------------------------------------XXXX--------FXXXXXX---------X--XX--XXXXX--XX--XX
+XXXXXXXXXXXXXXXX----------------XX----------------------------------------------XXXX--------XXXXXXX----F----X--XX--XXXXX--XX--XX
+XXXXXXXXXXXXXXXX----------------XX----------------------------------------------XXXX------X-XXXXXXX---ooo---X--XX--XXXXX--XX--XX
+XXXXXXXXXXXXXXXX----------------XXXXXXXXXXXFXXXXXXXXXXXFXXXXXXXXXXXFXXXXXXXXXXXXXXXX--------XXXXXXXXXXXXXXXXX--XX--XXXXXXXXXXXXX
+XXXXXXXXXXXXXXXX----------------XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX--X-----XXXXXXXXXXXXXXXXX--XX--XXXXXXXXXXXXX

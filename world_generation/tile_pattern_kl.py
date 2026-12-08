@@ -83,7 +83,7 @@ def _iter_patterns(
 
 def tile_pattern_distribution(
     level_set: Sequence[Sequence[Sequence[str]]],
-    window: Tuple[int, int] = (2, 2),
+    window: Tuple[int, int] = (4, 4),
     stride: Tuple[int, int] = (1, 1),
 ) -> Counter[Pattern]:
     """Build a tile-pattern histogram for a level set."""
@@ -150,7 +150,7 @@ def kl_divergence(p_probs: Sequence[float], q_probs: Sequence[float]) -> float:
     return value
 
 
-def crossed_divergence(p_probs: Sequence[float], q_probs: Sequence[float], w=0.3) -> float:
+def crossed_divergence(p_probs: Sequence[float], q_probs: Sequence[float], w=0.5) -> float:
     """Symmetric and finite divergence between two distributions."""
     if len(p_probs) != len(q_probs):
         raise ValueError("Probability vectors must have equal length")
@@ -162,7 +162,7 @@ def crossed_divergence(p_probs: Sequence[float], q_probs: Sequence[float], w=0.3
 def compare_level_sets_tile_pattern_kl(
     set_a: Sequence[Sequence[Sequence[str]]],
     set_b: Sequence[Sequence[Sequence[str]]],
-    window: Tuple[int, int] = (2, 2),
+    window: Tuple[int, int] = (4, 4),
     stride: Tuple[int, int] = (1, 1),
     smoothing: float = 1e-6,
 ) -> Dict[str, float]:
@@ -197,7 +197,7 @@ def compare_level_sets_tile_pattern_kl(
 def evaluate_level_folders(
     set_a_path: Path,
     set_b_path: Path,
-    window: Tuple[int, int] = (2, 2),
+    window: Tuple[int, int] = (4, 4),
     stride: Tuple[int, int] = (1, 1),
     smoothing: float = 1e-6,
     recursive: bool = True,
@@ -224,7 +224,7 @@ def evaluate_named_domains(
     domain_a: str,
     domain_b: str,
     domain_root: Path = _DEFAULT_DOMAIN_ROOT,
-    window: Tuple[int, int] = (2, 2),
+    window: Tuple[int, int] = (4, 4),
     stride: Tuple[int, int] = (1, 1),
     smoothing: float = 1e-6,
     recursive: bool = True,
