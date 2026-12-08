@@ -26,16 +26,15 @@ python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.t
 
 Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `tabular_q` supports `features` and `tiles`; `torch_dqn` expects `rgb`.
 
-## 3. Stage 1 Classic Baseline
+## 3. Stage 1 Fixed-Domain Baseline
 
 ```bash
-python -m pip install -r requirements-benchmark.txt
 python -m mario_rl_env.benchmark train-classic --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 1 --checkpoint checkpoints\classic-seed1.pt --report benchmark\classic-seed1.json
 python -m mario_rl_env.benchmark train-classic --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 2 --checkpoint checkpoints\classic-seed2.pt --report benchmark\classic-seed2.json
-python -m mario_rl_env.benchmark compare --model random=random --training-env classic-seed1=gym-super-mario-bros --stages 1-1 1-2 2-1 4-2 --episodes 5 --seed 100 --report benchmark\classic-comparison.json
+python -m mario_rl_env.benchmark compare --model random=random --training-env classic-seed1=local_mario_engine --stages 1-1 1-2 2-1 4-2 --episodes 5 --seed 100 --report benchmark\classic-comparison.json
 ```
 
-The comparison JSON includes per-stage episodes, win/death rates, progress, environment summaries, pairwise differences, and optional `rliable` aggregation.
+The benchmark loads these stages from `Super_Mario_Brothers_Maps\Domains` and runs them in the local Mario engine. The existing `train-classic` command name remains supported. The comparison JSON includes per-stage episodes, win/death rates, progress, environment summaries, pairwise differences, and optional `rliable` aggregation.
 
 ## 4. Procedural DDRB Loop
 
@@ -74,10 +73,10 @@ python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.t
 ```bash
 python main.py --mode training --agent torch_dqn --episodes 500 --batch-size 10 --seed 20 --checkpoint-path checkpoints\procedural-dqn.pt --report-file reports\procedural-dqn.json
 python -m mario_rl_env.benchmark train-classic --agent torch_dqn --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 21 --checkpoint checkpoints\classic-dqn.pt --report benchmark\classic-dqn.json
-python -m mario_rl_env.benchmark compare --model procedural=checkpoints\procedural-dqn.pt --training-env procedural=procedural_custom_simulator --model classic=checkpoints\classic-dqn.pt --training-env classic=gym-super-mario-bros --model random=random --training-env random=random_floor --stages 1-1 1-2 2-1 4-2 --procedural-level-set Super_Mario_Brothers_Maps\Processed\mario-1-1.txt Super_Mario_Brothers_Maps\Processed\mario-4-2.txt --episodes 5 --seed 200 --report benchmark\cross-origin-comparison.json
+python -m mario_rl_env.benchmark compare --model procedural=checkpoints\procedural-dqn.pt --training-env procedural=procedural_custom_simulator --model classic=checkpoints\classic-dqn.pt --training-env classic=local_mario_engine --model random=random --training-env random=random_floor --stages 1-1 1-2 2-1 4-2 --procedural-level-set Super_Mario_Brothers_Maps\Processed\mario-1-1.txt Super_Mario_Brothers_Maps\Processed\mario-4-2.txt --episodes 5 --seed 200 --report benchmark\cross-origin-comparison.json
 ```
 
-The report separates classic and `procedural:` held-out levels and includes cross-origin summaries and `rliable` metrics when `rliable` is installed.
+The report separates fixed-domain and `procedural:` held-out levels and includes cross-origin summaries and `rliable` metrics when `rliable` is installed.
 
 ## 7. Human Play and Diversity
 

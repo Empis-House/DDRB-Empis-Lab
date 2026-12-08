@@ -48,6 +48,7 @@ try:
         SCREEN_H, SCREEN_W, TILE_SIZE, FPS,
         OBS_TILES_W, OBS_TILES_H,
         MAX_STEPS_PER_EPISODE,
+        PhysicsProfile, get_physics_profile,
     )
     from .tilemap import TileMap, TileType, SOLID_TILES, parse_tilemap
     from .game_state import GameState
@@ -57,6 +58,7 @@ except ImportError:
         SCREEN_H, SCREEN_W, TILE_SIZE, FPS,
         OBS_TILES_W, OBS_TILES_H,
         MAX_STEPS_PER_EPISODE,
+        PhysicsProfile, get_physics_profile,
     )
     from tilemap import TileMap, TileType, SOLID_TILES, parse_tilemap
     from game_state import GameState
@@ -77,6 +79,18 @@ ACTION_MAP: List[dict] = [
 ]
 
 N_ACTIONS = len(ACTION_MAP)
+ACTION_MAP_EXTENDED: List[dict] = ACTION_MAP + [
+    {'left': True, 'run': True},
+    {'left': True, 'run': True, 'jump': True},
+    {'run': True},
+    {'run': True, 'jump': True},
+    {'down': True},
+]
+N_ACTIONS_EXTENDED = len(ACTION_MAP_EXTENDED)
+ACTION_SETS = {
+    'default': ACTION_MAP,
+    'extended': ACTION_MAP_EXTENDED,
+}
 
 # feature vector length (must match _make_feature_obs)
 N_FEATURES = 2 + 2 + 1 + 1 + 1 + 1 + OBS_TILES_H * OBS_TILES_W + 4 * 5
@@ -114,6 +128,8 @@ class MarioEnv(gym.Env):
         obs_mode: str = "rgb",
         render_mode: Optional[str] = None,
         fps: int = FPS,
+        physics_profile: PhysicsProfile | str = "nes",
+        action_set: str = "default",
     ):
         super().__init__()
         assert obs_mode in ("rgb", "tiles", "features", "features_layers"), \
@@ -122,6 +138,12 @@ class MarioEnv(gym.Env):
         self.obs_mode = obs_mode
         self.render_mode = render_mode
         self.fps = fps
+        self.physics_profile = get_physics_profile(physics_profile)
+        try:
+            self.action_map = ACTION_SETS[action_set]
+        except KeyError as exc:
+            raise ValueError(f"Unknown action set: {action_set!r}") from exc
+        self.action_set = action_set
 
         # Load tilemap once; GameState clones it per episode
         self._load_tilemap(map_path)
@@ -133,7 +155,7 @@ class MarioEnv(gym.Env):
         self._auto_render = render_mode == "human"
 
         # ── Spaces ────────────────────────────────────────────────────────────
-        self.action_space = spaces.Discrete(N_ACTIONS)
+        self.action_space = spaces.Discrete(len(self.action_map))
 
         if obs_mode == "rgb":
             self.observation_space = spaces.Box(
@@ -162,7 +184,10 @@ class MarioEnv(gym.Env):
 
     def _load_tilemap(self, map_path: Any) -> None:
         self._tilemap_source = parse_tilemap(map_path)
-        self._gs = GameState(tilemap_source=self._tilemap_source)
+        self._gs = GameState(
+            tilemap_source=self._tilemap_source,
+            physics_profile=self.physics_profile,
+        )
 
     # ── Gymnasium API ─────────────────────────────────────────────────────────
 
@@ -183,7 +208,7 @@ class MarioEnv(gym.Env):
     def step(
         self, action: int
     ) -> Tuple[np.ndarray, float, bool, bool, dict]:
-        acts = ACTION_MAP[int(action)]
+        acts = self.action_map[int(action)]
         return self.step_with_actions(acts)
 
     def step_with_actions(
@@ -268,14 +293,14 @@ class MarioEnv(gym.Env):
         mario_col = int(mario.cx // TILE_SIZE)
         mario_row = int(mario.cy // TILE_SIZE)
 
-        half_w = OBS_TILES_W // 2
+        start_col = gs.cam_x // TILE_SIZE
         half_h = OBS_TILES_H // 2
 
         grid = np.zeros((OBS_TILES_H, OBS_TILES_W), dtype=np.int8)
         for ri, row in enumerate(range(mario_row - half_h,
                                         mario_row - half_h + OBS_TILES_H)):
-            for ci, col in enumerate(range(mario_col - half_w,
-                                            mario_col - half_w + OBS_TILES_W)):
+            for ci, col in enumerate(range(start_col,
+                                            start_col + OBS_TILES_W)):
                 grid[ri, ci] = int(tm.get(col, row))
 
         # overlay goombas
@@ -286,7 +311,7 @@ class MarioEnv(gym.Env):
             gc = int(g.cx / TILE_SIZE)
             gr = int(g.cy / TILE_SIZE)
             ri = gr - (mario_row - half_h)
-            ci = gc - (mario_col - half_w)
+            ci = gc - start_col
             if 0 <= ri < OBS_TILES_H and 0 <= ci < OBS_TILES_W:
                 grid[ri, ci] = GOOMBA_TILE_VAL
 
@@ -312,17 +337,17 @@ class MarioEnv(gym.Env):
                     per goomba: [exists, dx/screen_w, dy/screen_h, goomba_vx_dir]
         """
         try:
-            from .constants import (MARIO_RUN_SPEED, MAX_FALL_SPEED,
-                                    SCREEN_W, SCREEN_H)
+            from .constants import SCREEN_W, SCREEN_H
             from .entities import MarioState
         except ImportError:
-            from constants import (MARIO_RUN_SPEED, MAX_FALL_SPEED,
-                                   SCREEN_W, SCREEN_H)
+            from constants import SCREEN_W, SCREEN_H
             from entities import MarioState
 
         gs = self._gs
         mario = gs.mario
         tm = gs.tilemap
+        run_speed = gs.physics_profile.run_speed
+        max_fall_speed = gs.physics_profile.max_fall_speed
 
         pw = tm.pixel_width or 1
         ph = tm.pixel_height or 1
@@ -331,8 +356,8 @@ class MarioEnv(gym.Env):
         feats: List[float] = [
             mario.x / pw,
             mario.y / ph,
-            np.clip(mario.vx / MARIO_RUN_SPEED, -1, 1),
-            np.clip(mario.vy / MAX_FALL_SPEED, -1, 1),
+            np.clip(mario.vx / run_speed, -1, 1),
+            np.clip(mario.vy / max_fall_speed, -1, 1),
             float(mario.on_ground),
             mario.coins / 100.0,
             mario.kills / 50.0,
@@ -374,14 +399,14 @@ class MarioEnv(gym.Env):
 
         mario_col = int(mario.cx // TILE_SIZE)
         mario_row = int(mario.cy // TILE_SIZE)
-        half_w = OBS_TILES_W // 2
+        start_col = gs.cam_x // TILE_SIZE
         half_h = OBS_TILES_H // 2
 
         mask = np.zeros((OBS_TILES_H, OBS_TILES_W), dtype=np.float32)
         for ri, row in enumerate(range(mario_row - half_h,
                                         mario_row - half_h + OBS_TILES_H)):
-            for ci, col in enumerate(range(mario_col - half_w,
-                                            mario_col - half_w + OBS_TILES_W)):
+            for ci, col in enumerate(range(start_col,
+                                            start_col + OBS_TILES_W)):
                 if tm.get(col, row) == TileType.AIR and tm.get(col, row + 1) in SOLID_TILES:
                     mask[ri, ci] = 1.0
         return mask
@@ -394,14 +419,14 @@ class MarioEnv(gym.Env):
 
         mario_col = int(mario.cx // TILE_SIZE)
         mario_row = int(mario.cy // TILE_SIZE)
-        half_w = OBS_TILES_W // 2
+        start_col = gs.cam_x // TILE_SIZE
         half_h = OBS_TILES_H // 2
 
         mask = np.zeros((OBS_TILES_H, OBS_TILES_W), dtype=np.float32)
         for ri, row in enumerate(range(mario_row - half_h,
                                         mario_row - half_h + OBS_TILES_H)):
-            for ci, col in enumerate(range(mario_col - half_w,
-                                            mario_col - half_w + OBS_TILES_W)):
+            for ci, col in enumerate(range(start_col,
+                                            start_col + OBS_TILES_W)):
                 if tm.get(col, row) in SOLID_TILES:
                     mask[ri, ci] = 1.0
         return mask

@@ -301,10 +301,7 @@ class Renderer:
     # ── Camera ────────────────────────────────────────────────────────────────
 
     def _camera_x(self, gs: GameState) -> int:
-        half_w = SCREEN_W // 2
-        cx = int(gs.mario.cx) - half_w
-        max_cam = gs.tilemap.pixel_width - SCREEN_W
-        return max(0, min(cx, max_cam))
+        return gs.cam_x
 
     # ── Backdrop ─────────────────────────────────────────────────────────────
 

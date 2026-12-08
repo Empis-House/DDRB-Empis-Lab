@@ -13,9 +13,7 @@ from typing import List, Optional, Tuple
 
 try:
     from .constants import (
-        TILE_SIZE, GOOMBA_SPEED,
-        SCREEN_W,
-        MARIO_WALK_SPEED, BOUNCE_VY,
+        TILE_SIZE, SCREEN_W, PhysicsProfile, get_physics_profile,
         REWARD_PER_TILE_RIGHT, REWARD_PER_TILE_LEFT,
         REWARD_KILL_ENEMY, REWARD_COIN, REWARD_DEATH,
         REWARD_WIN, REWARD_TIME_STEP,
@@ -26,9 +24,7 @@ try:
     from .physics import move_mario, move_goomba, check_mario_goomba
 except ImportError:
     from constants import (
-        TILE_SIZE, GOOMBA_SPEED,
-        SCREEN_W,
-        MARIO_WALK_SPEED, BOUNCE_VY,
+        TILE_SIZE, SCREEN_W, PhysicsProfile, get_physics_profile,
         REWARD_PER_TILE_RIGHT, REWARD_PER_TILE_LEFT,
         REWARD_KILL_ENEMY, REWARD_COIN, REWARD_DEATH,
         REWARD_WIN, REWARD_TIME_STEP,
@@ -59,6 +55,7 @@ class GameState:
         A fresh copy is cloned per episode so blocks can be consumed.
     """
     tilemap_source: TileMap        # immutable reference (never modified)
+    physics_profile: PhysicsProfile | str = "nes"
     tilemap: TileMap = field(init=False)  # per-episode clone
     mario: Mario = field(init=False)
     goombas: List[Goomba] = field(init=False, default_factory=list)
@@ -66,6 +63,7 @@ class GameState:
     step_count: int = field(init=False, default=0)
     total_reward: float = field(init=False, default=0.0)
     done: bool = field(init=False, default=False)
+    cam_x: int = field(init=False, default=0)
 
     # Track furthest x for progress reward
     _max_x: float = field(init=False, default=0.0)
@@ -73,6 +71,7 @@ class GameState:
     _horizontal_stuck_steps: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
+        self.physics_profile = get_physics_profile(self.physics_profile)
         self.reset()
 
     # ── Public API ───────────────────────────────────────────────────────────
@@ -85,6 +84,7 @@ class GameState:
         self.step_count = 0
         self.total_reward = 0.0
         self.done = False
+        self.cam_x = 0
         self.mario.jump_buffer = 0
         self.mario.coyote_time = 0
         self._max_x = self.mario.x
@@ -113,59 +113,91 @@ class GameState:
         info: dict = {}
 
         # ── Physics ──────────────────────────────────────────────────────
-        events = move_mario(self.mario, self.tilemap, actions)
+        events = move_mario(
+            self.mario, self.tilemap, actions, self.physics_profile, self.cam_x
+        )
+        self._advance_camera()
 
         # Activate goombas when they enter the visible viewport so they
         # remain idle until the player can see them. This prevents enemies
         # from moving before the camera reaches them.
-        try:
-            half_w = SCREEN_W // 2
-            cam_x = max(0, min(int(self.mario.cx) - half_w,
-                               self.tilemap.pixel_width - SCREEN_W))
-        except Exception:
-            # conservative fallback if tilemap pixel width missing
-            cam_x = max(0, int(self.mario.cx) - SCREEN_W // 2)
-
         for g in self.goombas:
+            if (
+                g.state == GoombaState.DEAD
+                or g.x + g.w <= self.cam_x
+                or g.y > self.tilemap.pixel_height
+            ):
+                g.state = GoombaState.DEAD
+                continue
             # if goomba hasn't been activated yet, start moving when any
             # part of its bounding box becomes visible in the viewport
             if g.is_alive() and abs(g.vx) < 1e-6:
-                if (g.x + g.w) >= cam_x and g.x <= cam_x + SCREEN_W:
+                if (g.x + g.w) >= self.cam_x and g.x <= self.cam_x + SCREEN_W:
                     # default direction: move left
-                    g.vx = -GOOMBA_SPEED
+                    g.vx = -self.physics_profile.goomba_speed
 
         for g in self.goombas:
-            move_goomba(g, self.tilemap)
+            if g.state != GoombaState.DEAD:
+                move_goomba(g, self.tilemap, self.physics_profile)
 
         # ── Enemy interactions ────────────────────────────────────────────
+        if events['landed']:
+            self.mario.stomp_chain = 0
         stomped_any = False
+        hit_any = False
         for g in self.goombas:
-            result = check_mario_goomba(self.mario, g)
+            result = check_mario_goomba(
+                self.mario, g, events['pre_move_bottom'], events['pre_move_vy']
+            )
             if result == 'stomp':
                 g.state = GoombaState.SQUISHED
                 g.squish_timer = 15
                 g.vx = 0.0
-                self.mario.kills += 1
-                reward += REWARD_KILL_ENEMY
-                self.mario.score += 100
+                reward += self._register_enemy_kill()
                 info['killed_goomba'] = True
                 stomped_any = True
+            elif result == 'hit':
+                hit_any = True
 
         if stomped_any:
-            self.mario.vy = BOUNCE_VY
-            self.mario.stomp_grace_frames = max(self.mario.stomp_grace_frames, 8)
-        else:
-            for g in self.goombas:
-                if check_mario_goomba(self.mario, g) == 'hit':
-                    self._damage_mario()
-                    reward += REWARD_DEATH
-                    info['took_damage'] = True
-                    break
+            if self.mario.state != MarioState.DEAD:
+                self.mario.vy = self.physics_profile.bounce_vy
+            self.mario.stomp_grace_frames = max(
+                self.mario.stomp_grace_frames,
+                self.physics_profile.stomp_grace_frames,
+            )
+        if hit_any:
+            self._damage_mario()
+            reward += REWARD_DEATH
+            info['took_damage'] = True
 
         # ── Remove dead goombas ───────────────────────────────────────────
-        self.goombas = [g for g in self.goombas if g.state != GoombaState.DEAD]
+        self.goombas = [
+            g for g in self.goombas
+            if g.state != GoombaState.DEAD
+            and g.x + g.w > self.cam_x
+            and g.y <= self.tilemap.pixel_height
+        ]
 
         # ── Block events ─────────────────────────────────────────────────
+        bumped_block = events.get('bumped_block')
+        if bumped_block:
+            col, row = bumped_block
+            block_left = col * TILE_SIZE
+            block_top = row * TILE_SIZE
+            for g in self.goombas:
+                if (
+                    g.is_alive()
+                    and g.x < block_left + TILE_SIZE
+                    and g.x + g.w > block_left
+                    and g.y + g.h <= block_top + 2
+                ):
+                    g.state = GoombaState.DEAD
+                    reward += self._register_enemy_kill()
+                    info['killed_goomba'] = True
+            self.goombas = [g for g in self.goombas if g.state != GoombaState.DEAD]
+            info['bumped_block'] = bumped_block
+
         if events['coin']:
             self.mario.coins += 1
             self.mario.score += 200
@@ -241,6 +273,9 @@ class GameState:
             'mario_state':  self.mario.state.name,
             'total_reward': self.total_reward,
             'n_goombas':    len(self.goombas),
+            'cam_x':        self.cam_x,
+            'stomp_chain':  self.mario.stomp_chain,
+            'lives':        self.mario.lives,
         })
 
         if self.done or truncated:
@@ -269,6 +304,24 @@ class GameState:
         )
 
     # ── Internal helpers ─────────────────────────────────────────────────────
+
+    def _advance_camera(self) -> None:
+        """Advance the one-way camera once Mario passes its seven-tile anchor."""
+        max_cam = max(0, self.tilemap.pixel_width - SCREEN_W)
+        if self.mario.x > self.cam_x + 7 * TILE_SIZE:
+            target = int(self.mario.x - 7 * TILE_SIZE)
+            self.cam_x = max(self.cam_x, min(target, max_cam))
+
+    def _register_enemy_kill(self) -> float:
+        chain_scores = (100, 200, 400, 500, 800, 1000, 2000, 4000, 5000, 8000)
+        chain_index = self.mario.stomp_chain
+        self.mario.stomp_chain += 1
+        self.mario.kills += 1
+        if chain_index < len(chain_scores):
+            self.mario.score += chain_scores[chain_index]
+        else:
+            self.mario.lives += 1
+        return REWARD_KILL_ENEMY
 
     def _spawn_mario(self) -> Mario:
         """
@@ -333,8 +386,10 @@ class GameState:
     def _damage_mario(self) -> None:
         """Apply one hit to Mario."""
         if self.mario.state == MarioState.BIG:
+            feet = self.mario.y + self.mario.h
             self.mario.state = MarioState.SMALL
-            self.mario.invincible_frames = 90   # 1.5 s invincibility
+            self.mario.y = feet - self.mario.h
+            self.mario.invincible_frames = self.physics_profile.invincibility_frames
         else:
             self.mario.state = MarioState.DEAD
             self.mario.vy = -8.0   # death bounce

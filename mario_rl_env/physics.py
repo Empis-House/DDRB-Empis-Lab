@@ -17,24 +17,14 @@ from typing import Tuple, Optional
 try:
     from .constants import (
         TILE_SIZE,
-        GRAVITY, MAX_FALL_SPEED,
-        MARIO_WALK_SPEED, MARIO_RUN_SPEED, MARIO_JUMP_VY,
-        MARIO_WALK_ACCEL, MARIO_RUN_ACCEL, MARIO_AIR_ACCEL,
-        MARIO_FRICTION, MARIO_AIR_FRICTION,
-        MARIO_COYOTE_FRAMES, MARIO_JUMP_BUFFER_FRAMES,
-        GOOMBA_SPEED,
+        PhysicsProfile, get_physics_profile,
     )
     from .tilemap import TileMap, TileType
     from .entities import Mario, Goomba, MarioState, GoombaState
 except ImportError:
     from constants import (
         TILE_SIZE,
-        GRAVITY, MAX_FALL_SPEED,
-        MARIO_WALK_SPEED, MARIO_RUN_SPEED, MARIO_JUMP_VY,
-        MARIO_WALK_ACCEL, MARIO_RUN_ACCEL, MARIO_AIR_ACCEL,
-        MARIO_FRICTION, MARIO_AIR_FRICTION,
-        MARIO_COYOTE_FRAMES, MARIO_JUMP_BUFFER_FRAMES,
-        GOOMBA_SPEED,
+        PhysicsProfile, get_physics_profile,
     )
     from tilemap import TileMap, TileType
     from entities import Mario, Goomba, MarioState, GoombaState
@@ -71,7 +61,13 @@ def _approach(value: float, target: float, max_delta: float) -> float:
     return target
 
 
-def move_mario(mario: Mario, tilemap: TileMap, actions: dict) -> dict:
+def move_mario(
+    mario: Mario,
+    tilemap: TileMap,
+    actions: dict,
+    profile: PhysicsProfile | str | None = None,
+    cam_x: float = 0.0,
+) -> dict:
     """
     Apply one physics frame to *mario* given a dict of active actions:
         actions = {
@@ -89,38 +85,68 @@ def move_mario(mario: Mario, tilemap: TileMap, actions: dict) -> dict:
             'pipe_entry': Optional[str],  # 'red' | 'blue' | None
         }
     """
-    events = {'coin': False, 'brick_broken': False, 'fell_pit': False, 'pipe_entry': None}
+    physics = get_physics_profile(profile)
+    events = {
+        'coin': False, 'brick_broken': False, 'fell_pit': False,
+        'pipe_entry': None, 'bumped_block': None, 'landed': False,
+        'pre_move_bottom': mario.y + mario.h, 'pre_move_vy': mario.vy,
+    }
 
     if mario.state == MarioState.DEAD:
         # dead Mario: just fall through the world
-        mario.vy = min(mario.vy + GRAVITY, MAX_FALL_SPEED)
+        mario.vy = min(mario.vy + physics.gravity, physics.max_fall_speed)
         mario.y += mario.vy
         return events
 
-    mario.running = bool(actions.get('run'))
+    pipe_actions = actions
+    if mario.pipe_lock_frames > 0:
+        mario.pipe_lock_frames -= 1
+        actions = {}
+
+    jump_pressed = bool(actions.get('jump'))
+    run_pressed = bool(actions.get('run'))
+    jump_started = False
+    was_grounded = mario.on_ground
+    if physics.name == 'legacy':
+        if jump_pressed:
+            mario.jump_buffer = physics.jump_buffer_frames
+        elif mario.jump_buffer > 0:
+            mario.jump_buffer -= 1
+
+        if mario.on_ground:
+            mario.coyote_time = physics.coyote_frames
+        if mario.jump_buffer > 0 and (mario.on_ground or mario.coyote_time > 0):
+            jump_started = True
+            mario.jump_buffer = 0
+            mario.coyote_time = 0
+        if not mario.on_ground and mario.coyote_time > 0:
+            mario.coyote_time -= 1
+    else:
+        jump_started = jump_pressed and not mario.previous_jump and mario.on_ground
+        mario.jump_buffer = 0
+        mario.coyote_time = 0
+
+    mario.previous_jump = bool(pipe_actions.get('jump'))
+
+    mario.running = (
+        run_pressed
+        if mario.on_ground or jump_started or physics.name == 'legacy'
+        else mario.running
+    )
     move_left = bool(actions.get('left'))
     move_right = bool(actions.get('right'))
-    speed = MARIO_RUN_SPEED if mario.running else MARIO_WALK_SPEED
+    speed = physics.run_speed if mario.running else physics.walk_speed
 
-    # ── jump buffering + coyote time ──────────────────────────────────────
-    if actions.get('jump'):
-        mario.jump_buffer = MARIO_JUMP_BUFFER_FRAMES
-    elif mario.jump_buffer > 0:
-        mario.jump_buffer -= 1
-
-    if mario.on_ground:
-        mario.coyote_time = MARIO_COYOTE_FRAMES
-
-    # Keep the current coyote grace available for the same frame so a jump
-    # pressed just after leaving the ground still triggers as expected.
-    if mario.jump_buffer > 0 and (mario.on_ground or mario.coyote_time > 0):
-        mario.vy = MARIO_JUMP_VY
+    if jump_started:
+        takeoff_speed = abs(mario.vx)
+        for threshold, jump_vy, jump_gravity, fall_gravity in physics.jump_tiers:
+            if takeoff_speed < threshold:
+                mario.vy = jump_vy
+                mario.jump_gravity = jump_gravity
+                mario.fall_gravity = fall_gravity
+                break
+        mario.jump_speed_cap = physics.run_speed if run_pressed else physics.walk_speed
         mario.on_ground = False
-        mario.coyote_time = 0
-        mario.jump_buffer = 0
-
-    if not mario.on_ground and mario.coyote_time > 0:
-        mario.coyote_time -= 1
 
     # ── horizontal input ──────────────────────────────────────────────────
     if move_right and not move_left:
@@ -133,39 +159,67 @@ def move_mario(mario: Mario, tilemap: TileMap, actions: dict) -> dict:
         target_vx = 0.0
 
     if target_vx == 0.0:
-        friction = MARIO_FRICTION if mario.on_ground else MARIO_AIR_FRICTION
-        mario.vx = _approach(mario.vx, 0.0, friction)
+        friction = physics.ground_friction if mario.on_ground else physics.air_friction
+        if physics.name == 'legacy' or mario.on_ground:
+            mario.vx = _approach(mario.vx, 0.0, friction)
     else:
-        accel_rate = MARIO_RUN_ACCEL if mario.running else MARIO_WALK_ACCEL
-        if not mario.on_ground:
-            accel_rate *= 0.7
-        mario.vx = _approach(mario.vx, target_vx, accel_rate)
+        if physics.name == 'legacy':
+            accel_rate = physics.run_accel if mario.running else physics.walk_accel
+            if not mario.on_ground:
+                accel_rate *= 0.7
+            mario.vx = _approach(mario.vx, target_vx, accel_rate)
+        else:
+            if not mario.on_ground and mario.jump_speed_cap > 0:
+                speed = mario.jump_speed_cap
+                target_vx = speed if move_right and not move_left else -speed
+            accel_rate = physics.run_accel if mario.running else physics.walk_accel
+            if mario.vx * target_vx < 0:
+                mario.vx = _approach(mario.vx, 0.0, physics.skid_deceleration)
+            else:
+                mario.vx = _approach(mario.vx, target_vx, accel_rate)
 
     # ── gravity ───────────────────────────────────────────────────────────
-    mario.vy = min(mario.vy + GRAVITY, MAX_FALL_SPEED)
+    if physics.name == 'legacy':
+        gravity = physics.gravity
+    elif mario.vy < 0 and jump_pressed:
+        gravity = mario.jump_gravity or physics.gravity
+    else:
+        gravity = mario.fall_gravity or physics.gravity
+    mario.vy = min(mario.vy + gravity, physics.max_fall_speed)
 
     # ── invincibility timer ───────────────────────────────────────────────
     if mario.invincible_frames > 0:
         mario.invincible_frames -= 1
     if mario.stomp_grace_frames > 0:
         mario.stomp_grace_frames -= 1
+    pre_move_bottom = mario.y + mario.h
+    pre_move_vy = mario.vy
 
     # ── X movement ────────────────────────────────────────────────────────
     mario.x += mario.vx
     # clamp to left world boundary
-    if mario.x < 0:
-        mario.x = 0.0
+    if mario.x < cam_x:
+        mario.x = float(cam_x)
         mario.vx = 0.0
 
     _resolve_x(mario, tilemap)
+    if mario.x < cam_x:
+        mario.x = float(cam_x)
+        mario.vx = 0.0
 
     # ── Y movement ────────────────────────────────────────────────────────
     mario.on_ground = False
     mario.y += mario.vy
-    coin, brick = _resolve_y(mario, tilemap)
+    coin, brick, bumped_block = _resolve_y(mario, tilemap)
     events['coin'] = coin or _collect_overlapping_coins(mario, tilemap)
     events['brick_broken'] = brick
-    events['pipe_entry'] = _detect_pipe_entry(mario, tilemap, actions)
+    events['bumped_block'] = bumped_block
+    events['pre_move_bottom'] = pre_move_bottom
+    events['pre_move_vy'] = pre_move_vy
+    events['landed'] = not was_grounded and mario.on_ground
+    events['pipe_entry'] = _detect_pipe_entry(mario, tilemap, pipe_actions)
+    if events['pipe_entry']:
+        mario.pipe_lock_frames = 18
 
     # ── pit detection ─────────────────────────────────────────────────────
     if mario.y > tilemap.pixel_height-TILE_SIZE:
@@ -184,24 +238,28 @@ def _collect_overlapping_coins(mario: Mario, tilemap: TileMap) -> bool:
 
 def _detect_pipe_entry(mario: Mario, tilemap: TileMap, actions: dict) -> Optional[str]:
     """Return pipe color when crouching on an entry pipe top, else None."""
-    # Accept tiny grounding jitter while pressing down near a pipe top.
-    if not actions.get('down'):
+    down = bool(actions.get('down'))
+    new_down_press = down and not mario.previous_down
+    mario.previous_down = down
+    if not down:
+        mario.pipe_entry_latched = False
+    if not new_down_press or mario.pipe_entry_latched:
         return None
-    if not mario.on_ground and abs(mario.vy) > 1.0:
+    if not mario.on_ground:
         return None
 
     foot_row = int((mario.y + mario.h) // TILE_SIZE)
-    left_col = int(mario.x // TILE_SIZE)
-    right_col = int((mario.x + mario.w - 1) // TILE_SIZE)
-
-    candidates = {
-        tilemap.get(left_col, foot_row),
-        tilemap.get(right_col, foot_row),
-        tilemap.get(int(mario.cx // TILE_SIZE), foot_row),
-    }
-    if TileType.PIPE_RED_TOP_LEFT in candidates or TileType.PIPE_RED_TOP_RIGHT in candidates:
+    left_col = int(math.floor((mario.cx - TILE_SIZE / 2) / TILE_SIZE))
+    center_x = (left_col + 1) * TILE_SIZE
+    if abs(mario.cx - center_x) > TILE_SIZE * 0.25:
+        return None
+    left_type = tilemap.get(left_col, foot_row)
+    right_type = tilemap.get(left_col + 1, foot_row)
+    if left_type == TileType.PIPE_RED_TOP_LEFT and right_type == TileType.PIPE_RED_TOP_RIGHT:
+        mario.pipe_entry_latched = True
         return 'red'
-    if TileType.PIPE_BLUE_TOP_LEFT in candidates or TileType.PIPE_BLUE_TOP_RIGHT in candidates:
+    if left_type == TileType.PIPE_BLUE_TOP_LEFT and right_type == TileType.PIPE_BLUE_TOP_RIGHT:
+        mario.pipe_entry_latched = True
         return 'blue'
     return None
 
@@ -221,37 +279,58 @@ def _resolve_x(mario: Mario, tilemap: TileMap) -> None:
                 mario.vx = 0.0
 
 
-def _resolve_y(mario: Mario, tilemap: TileMap) -> Tuple[bool, bool]:
+def _resolve_y(
+    mario: Mario, tilemap: TileMap
+) -> Tuple[bool, bool, Optional[Tuple[int, int]]]:
     """Push mario out of solid tiles along Y axis.
-    Returns (coin_awarded, brick_broken)."""
+    Returns (coin_awarded, brick_broken, bumped_block)."""
     coin = False
     brick = False
-    for col, row in _tiles_for_rect(mario.x, mario.y, mario.w, mario.h):
-        if tilemap.is_solid(col, row):
-            tile_y1 = row * TILE_SIZE
-            tile_y2 = tile_y1 + TILE_SIZE
-            if mario.y + mario.h > tile_y1 and mario.y < tile_y2:
-                if mario.vy > 0:
-                    # landing on top
+    bumped_block = None
+    if mario.vy > 0:
+        for col, row in _tiles_for_rect(mario.x, mario.y, mario.w, mario.h):
+            if tilemap.is_solid(col, row):
+                tile_y1 = row * TILE_SIZE
+                if mario.y + mario.h > tile_y1 and mario.y < tile_y1 + TILE_SIZE:
                     mario.y = tile_y1 - mario.h
                     mario.vy = 0.0
                     mario.on_ground = True
-                elif mario.vy < 0:
-                    # hitting ceiling
-                    mario.y = tile_y2
-                    mario.vy = 0.0
-                    # hit block from below
-                    coin = coin or tilemap.hit_block(col, row)
-                    if mario.state == MarioState.BIG:
-                        brk = tilemap.break_brick(col, row)
-                        brick = brick or brk
-    return coin, brick
+                    break
+    elif mario.vy < 0:
+        center_col = int((mario.x + mario.w / 2) // TILE_SIZE)
+        row_lo = int(math.floor(mario.y / TILE_SIZE))
+        row_hi = int(math.floor((mario.y + mario.h - 1e-6) / TILE_SIZE))
+        for row in range(row_lo, row_hi + 1):
+            if not tilemap.is_solid(center_col, row):
+                continue
+            tile_y1 = row * TILE_SIZE
+            tile_y2 = tile_y1 + TILE_SIZE
+            if mario.y + mario.h <= tile_y1 or mario.y >= tile_y2:
+                continue
+            mario.y = tile_y2
+            mario.vy = 0.0
+            tile = tilemap.get(center_col, row)
+            if tile == TileType.QUESTION:
+                coin = tilemap.hit_block(center_col, row)
+                if coin:
+                    bumped_block = (center_col, row)
+            elif tile == TileType.BRICK:
+                bumped_block = (center_col, row)
+                if mario.state == MarioState.BIG:
+                    brick = tilemap.break_brick(center_col, row)
+            break
+    return coin, brick, bumped_block
 
 
 # ── Goomba movement ───────────────────────────────────────────────────────────
 
-def move_goomba(goomba: Goomba, tilemap: TileMap) -> None:
+def move_goomba(
+    goomba: Goomba,
+    tilemap: TileMap,
+    profile: PhysicsProfile | str | None = None,
+) -> None:
     """Apply one frame of movement to *goomba*."""
+    physics = get_physics_profile(profile)
     if goomba.state == GoombaState.DEAD:
         return
     if goomba.state == GoombaState.SQUISHED:
@@ -261,11 +340,11 @@ def move_goomba(goomba: Goomba, tilemap: TileMap) -> None:
         return
 
     # gravity
-    goomba.vy = min(goomba.vy + GRAVITY, MAX_FALL_SPEED)
+    goomba.vy = min(goomba.vy + physics.gravity, physics.max_fall_speed)
 
     # horizontal
     goomba.x += goomba.vx
-    _resolve_goomba_x(goomba, tilemap)
+    _resolve_goomba_x(goomba, tilemap, physics.goomba_speed)
 
     # vertical
     goomba.on_ground = False
@@ -284,7 +363,7 @@ def move_goomba(goomba: Goomba, tilemap: TileMap) -> None:
         goomba.state = GoombaState.DEAD
 
 
-def _resolve_goomba_x(goomba: Goomba, tilemap: TileMap) -> None:
+def _resolve_goomba_x(goomba: Goomba, tilemap: TileMap, goomba_speed: float) -> None:
     for col, row in _tiles_for_rect(goomba.x, goomba.y, goomba.w, goomba.h):
         if tilemap.is_solid(col, row):
             tile_x1 = col * TILE_SIZE
@@ -292,15 +371,10 @@ def _resolve_goomba_x(goomba: Goomba, tilemap: TileMap) -> None:
             if goomba.x + goomba.w > tile_x1 and goomba.x < tile_x2:
                 if goomba.vx > 0:
                     goomba.x = tile_x1 - goomba.w
-                    goomba.vx = -GOOMBA_SPEED
+                    goomba.vx = -goomba_speed
                 elif goomba.vx < 0:
                     goomba.x = tile_x2
-                    goomba.vx = GOOMBA_SPEED
-
-    # reverse at world left boundary
-    if goomba.x < 0:
-        goomba.x = 0.0
-        goomba.vx = GOOMBA_SPEED
+                    goomba.vx = goomba_speed
 
 
 def _resolve_goomba_y(goomba: Goomba, tilemap: TileMap) -> None:
@@ -320,7 +394,12 @@ def _resolve_goomba_y(goomba: Goomba, tilemap: TileMap) -> None:
 
 # ── Collision helpers ─────────────────────────────────────────────────────────
 
-def check_mario_goomba(mario: Mario, goomba: Goomba) -> Optional[str]:
+def check_mario_goomba(
+    mario: Mario,
+    goomba: Goomba,
+    pre_move_bottom: Optional[float] = None,
+    pre_move_vy: Optional[float] = None,
+) -> Optional[str]:
     """
     Returns:
         'stomp'  – Mario jumped on top of Goomba
@@ -336,8 +415,11 @@ def check_mario_goomba(mario: Mario, goomba: Goomba) -> Optional[str]:
     if not _overlaps(ml, mt, mr, mb, gl, gt, gr, gb):
         return None
 
-    # stomp: Mario falling, his bottom was above goomba's vertical centre last frame
-    if mario.vy > 0 and mb - mario.vy <= gt + goomba.h * 0.4:
+    if pre_move_bottom is None:
+        pre_move_bottom = mb - mario.vy
+    if pre_move_vy is None:
+        pre_move_vy = mario.vy
+    if pre_move_vy > 0 and pre_move_bottom <= gt + goomba.h * 0.4:
         return 'stomp'
 
     if mario.invincible_frames > 0 or mario.stomp_grace_frames > 0:

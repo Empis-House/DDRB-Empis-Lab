@@ -49,6 +49,20 @@ python -m pip install -r requirements.txt
 
 For the complete copy-pasteable experiment matrix, see [docs/EXPERIMENTS.md](./docs/EXPERIMENTS.md).
 
+### Mario physics and controls
+
+The custom environment defaults to the `nes` physics profile. Pass
+`physics_profile="legacy"` to `MarioEnv` or `GameState` to reproduce the
+previous movement constants and jump-buffer/coyote-time behavior. The default
+eight discrete action indices remain unchanged; pass `action_set="extended"`
+to enable left+run, left+run+jump, run-only, run+jump, and down actions.
+
+NES-profile jumps are edge-triggered: a discrete agent must emit a non-jump
+action for at least one frame before it can jump again. Holding jump across a
+landing does not initiate another jump. A held low-speed jump reaches at least
+four tiles; counter-steering from full run speed takes about six frames to
+cancel horizontal momentum before accelerating in the new direction.
+
 ### 1. Start the world-generation API
 
 The root `main.py` workflow expects the API to be running on `http://127.0.0.1:8000`.
@@ -131,20 +145,20 @@ Useful options:
 - `--quiet`: reduce custom logging output
 - `--no-color`: disable ANSI colors in logs
 
-### 2a. Compare procedural and classic-level training
+### 2a. Compare procedural and fixed-domain training
 
 The procedural `main.py` workflow uses a shared benchmark protocol for its
-custom-simulator training runs. Install the optional classic-SMB backend with
-Python 3.13:
+custom-simulator training runs. The benchmark uses the repository's fixed
+levels under `Super_Mario_Brothers_Maps/Domains` with the local Mario engine.
+Install the project dependencies with Python 3.13:
 
 ```bash
 python -m pip install -r requirements.txt
-python -m pip install -r requirements-benchmark.txt
 ```
 
-The optional `gym-super-mario-bros` backend depends on `nes-py`. Follow the
-upstream installation and ROM notices; the project does not distribute or
-license Nintendo ROMs.
+No external Mario emulator or ROM is required. The `train-classic` benchmark
+command name is retained for compatibility; its stages now load fixed domain
+maps in the local engine.
 
 Train the procedural baseline using the existing API workflow:
 
@@ -154,7 +168,7 @@ python main.py --agent torch_dqn --episodes 500 --batch-size 10 --seed 0 \
   --report-file procedural_training.json
 ```
 
-Train a fresh model on rotating classic stages:
+Train a fresh model on rotating fixed-domain stages:
 
 ```bash
 python -m mario_rl_env.benchmark train-classic \
@@ -162,25 +176,25 @@ python -m mario_rl_env.benchmark train-classic \
   --checkpoint checkpoints/benchmark-classic-v1.pt
 ```
 
-Evaluate both models on the same held-out classic stages and episode seeds:
+Evaluate both models on the same fixed-domain stages and episode seeds:
 
 ```bash
 python -m mario_rl_env.benchmark compare \
   --model procedural=checkpoints/benchmark-procedural-v1.pt \
   --training-env procedural=procedural_custom_simulator \
   --model classic=checkpoints/benchmark-classic-v1.pt \
-  --training-env classic=gym-super-mario-bros \
+  --training-env classic=local_mario_engine \
   --stages 1-1 1-2 2-1 4-2 --episodes 5 \
   --report benchmark/classic_comparison.json
 ```
 
 The comparison command currently accepts pixel-based `torch_dqn` checkpoints
 with the protocol's eight-action output layer. The evaluation JSON records
-training-environment labels, backend/library versions, seeds, per-stage
+training-environment labels, library versions, seeds, per-stage
 episodes, rewards, win/death rates, and progress. It also aggregates results
 by training environment and includes pairwise mean-reward, progress, and win-rate
 differences. Procedural training reports record hashes of generated levels;
-classic training reports record the stage used for each episode.
+fixed-domain training reports record the map used for each episode.
 
 Each benchmark command also writes validated episode records to
 `checkpoints/experiments.sqlite3` by default; override this with
@@ -209,10 +223,10 @@ export_json_schemas("schemas")
 ```
 
 Human freeplay can opt in to SQLite logging and trajectory sidecars with
-`--log-schema` and `--save-trajectories`. Install `requirements-benchmark.txt`
-for the optional classic SMB backend and `rliable` evaluation metrics.
+`--log-schema` and `--save-trajectories`. The root `requirements.txt` includes
+the optional `rliable` evaluation metrics package.
 
-Protocol conditions shared by the custom and NES-backed runs:
+Benchmark protocol conditions:
 
 - The same eight action indices and corresponding controls, in the existing
   custom environment's order; one environment/emulator frame per action.
@@ -222,18 +236,13 @@ Protocol conditions shared by the custom and NES-backed runs:
   progress, +2 per coin, -0.01 per step, +100 for a stage win, and -15 for
   death. Native backend rewards are retained separately in step info.
 - Progress is reported as horizontal tile widths advanced, with the first
-  environment step as the zero point (64 custom pixels or 16 NES pixels per
-  tile), rather than mixing raw pixel scales. Use the same `--seed` value in
-  both training commands for reproducible initialization and episode resets.
+  environment step as the zero point. Use the same `--seed` value in both
+  training commands for reproducible initialization and episode resets.
 - DQN receives RGB frames and applies its existing grayscale/84x84
-  preprocessing on either backend.
+  preprocessing in the local engine.
 
-This standardizes the **experiment protocol**, not gameplay mechanics. The
-custom simulator and NES ROM still have different physics, collision behavior,
-enemy behavior, and level geometry. Therefore classic-level scores compare
-transfer/performance under a common interface; they do not prove rule-for-rule
-gameplay equivalence. Generated levels remain available only in the custom
-simulator.
+The benchmark runs the same local engine on fixed domain maps; the optional
+procedural/OOD level set remains a separate evaluation input.
 
 ### 3. Run an agent on an existing map
 

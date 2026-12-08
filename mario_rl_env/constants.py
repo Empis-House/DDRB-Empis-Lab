@@ -3,6 +3,10 @@ constants.py – All tuneable parameters for the Mario RL environment.
 Edit here to adjust physics, screen size, rewards, etc.
 """
 
+from dataclasses import dataclass
+from math import inf
+from typing import Tuple
+
 # ── Tile geometry ──────────────────────────────────────────────────────────────
 TILE_SIZE: int = 64          # pixels per tile (must match your renderer scale)
 TILE_SIZE_F: float = float(TILE_SIZE)
@@ -19,20 +23,109 @@ MAX_STEPS_PER_EPISODE: int = 500000   # truncation limit
 HORIZONTAL_STUCK_STEPS: int = 1000    # stop after this many frames without new rightward progress
 
 # ── Physics ───────────────────────────────────────────────────────────────────
-GRAVITY: float          = 0.0156*TILE_SIZE_F    # px / frame²
-MAX_FALL_SPEED: float   = 0.375*TILE_SIZE_F    # px / frame  (terminal velocity)
-MARIO_WALK_SPEED: float = 0.078*TILE_SIZE_F    # px / frame
-MARIO_RUN_SPEED: float  = 0.141*TILE_SIZE_F     # px / frame
-MARIO_WALK_ACCEL: float = 0.032*TILE_SIZE_F      # px / frame²
-MARIO_RUN_ACCEL: float  = 0.046*TILE_SIZE_F      # px / frame²
-MARIO_AIR_ACCEL: float  = 0.022*TILE_SIZE_F      # px / frame²
-MARIO_FRICTION: float   = 0.055*TILE_SIZE_F      # px / frame²
-MARIO_AIR_FRICTION: float = 0.012*TILE_SIZE_F    # px / frame²
-MARIO_JUMP_VY: float    = -0.391*TILE_SIZE_F   # px / frame  (negative = upward)
+_K: float = TILE_SIZE_F / 16.0
+
+
+@dataclass(frozen=True)
+class PhysicsProfile:
+    """Physics constants in project pixels/frame; NES source values scale by TILE_SIZE / 16."""
+
+    name: str
+    walk_speed: float
+    run_speed: float
+    walk_accel: float
+    run_accel: float
+    ground_friction: float
+    skid_deceleration: float
+    air_friction: float
+    gravity: float
+    max_fall_speed: float
+    jump_buffer_frames: int
+    coyote_frames: int
+    invincibility_frames: int
+    stomp_grace_frames: int
+    jump_tiers: Tuple[Tuple[float, float, float, float], ...]
+    bounce_vy: float
+    goomba_speed: float
+
+
+NES_PHYSICS_PROFILE = PhysicsProfile(
+    name="nes",
+    walk_speed=1.5 * _K,
+    run_speed=2.5 * _K,
+    walk_accel=0.11 * _K,
+    run_accel=0.17 * _K,
+    ground_friction=0.051 * _K,
+    skid_deceleration=0.7 * _K,  # Cancels the 2.5-unit run cap in four frames.
+    air_friction=0.0,
+    gravity=0.125 * _K,
+    max_fall_speed=4.0 * _K,
+    jump_buffer_frames=0,
+    coyote_frames=0,
+    invincibility_frames=120,
+    stomp_grace_frames=0,
+    jump_tiers=(
+        # Offset the first-frame gravity step so the held low-speed apex is 4 tiles.
+        (1.0 * _K, -4.07 * _K, 0.125 * _K, 0.4375 * _K),
+        (1.5625 * _K, -4.0 * _K, 0.1171875 * _K, 0.375 * _K),
+        (inf, -5.0 * _K, 0.15625 * _K, 0.5625 * _K),
+    ),
+    bounce_vy=-4.0 * _K,
+    goomba_speed=0.5 * _K,
+)
+
+# Preserve the original engine's constants and input quirks for old experiments.
+LEGACY_PHYSICS_PROFILE = PhysicsProfile(
+    name="legacy",
+    walk_speed=0.078 * TILE_SIZE_F,
+    run_speed=0.141 * TILE_SIZE_F,
+    walk_accel=0.032 * TILE_SIZE_F,
+    run_accel=0.046 * TILE_SIZE_F,
+    ground_friction=0.055 * TILE_SIZE_F,
+    skid_deceleration=0.055 * TILE_SIZE_F,
+    air_friction=0.012 * TILE_SIZE_F,
+    gravity=0.0156 * TILE_SIZE_F,
+    max_fall_speed=0.375 * TILE_SIZE_F,
+    jump_buffer_frames=6,
+    coyote_frames=6,
+    invincibility_frames=90,
+    stomp_grace_frames=8,
+    jump_tiers=((inf, -0.391 * TILE_SIZE_F, 0.0156 * TILE_SIZE_F, 0.0156 * TILE_SIZE_F),),
+    bounce_vy=-0.219 * TILE_SIZE_F,
+    goomba_speed=0.0375 * TILE_SIZE_F,
+)
+
+DEFAULT_PHYSICS_PROFILE = NES_PHYSICS_PROFILE
+
+PHYSICS_PROFILES = {
+    "nes": NES_PHYSICS_PROFILE,
+    "legacy": LEGACY_PHYSICS_PROFILE,
+}
+
+
+def get_physics_profile(profile: PhysicsProfile | str | None = None) -> PhysicsProfile:
+    if profile is None:
+        return DEFAULT_PHYSICS_PROFILE
+    if isinstance(profile, PhysicsProfile):
+        return profile
+    try:
+        return PHYSICS_PROFILES[profile]
+    except KeyError as exc:
+        raise ValueError(f"Unknown physics profile: {profile!r}") from exc
+
+
+GRAVITY: float          = 0.125 * _K
+MAX_FALL_SPEED: float   = 4.0 * _K
+MARIO_WALK_SPEED: float = 1.5 * _K
+MARIO_RUN_SPEED: float  = 2.5 * _K
+MARIO_WALK_ACCEL: float = 0.037 * _K
+MARIO_RUN_ACCEL: float  = 0.056 * _K
+MARIO_FRICTION: float   = 0.051 * _K
+MARIO_JUMP_VY: float    = -4.0 * _K
 MARIO_JUMP_BUFFER_FRAMES: int = 6
 MARIO_COYOTE_FRAMES: int = 6
-BOUNCE_VY: float        = -0.219*TILE_SIZE_F    # when stomping an enemy
-GOOMBA_SPEED: float     = 0.0375*TILE_SIZE_F     # px / frame
+BOUNCE_VY: float        = -4.0 * _K
+GOOMBA_SPEED: float     = 0.5 * _K
 
 # ── Mario hitbox (fraction of tile) ──────────────────────────────────────────
 MARIO_W: int = int(TILE_SIZE * 0.75)   # 24 px

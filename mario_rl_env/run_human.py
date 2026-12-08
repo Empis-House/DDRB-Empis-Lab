@@ -67,6 +67,15 @@ def _get_registry() -> ArtifactRegistry:
     return _REGISTRY
 
 
+def _default_preview_map_path() -> str:
+    return str(
+        Path(__file__).resolve().parent.parent
+        / "Super_Mario_Brothers_Maps"
+        / "Processed"
+        / "mario-1-1.txt"
+    )
+
+
 class WorldGenerationApiClient:
     """Thin client for the world generation HTTP API used by infinite mode."""
 
@@ -1451,8 +1460,10 @@ def run(
         "miss": {"red": 0, "blue": 0},
     }
 
+    if not infinite_mode and map_path is None:
+        raise ValueError("map_path is required when not in infinite mode")
     env = MarioEnv(
-        map_path=(map_path if map_path is not None else None),
+        map_path=(map_path if map_path is not None else _default_preview_map_path()),
         obs_mode="rgb",
         render_mode="human",
         fps=fps,
@@ -1983,7 +1994,12 @@ def run_survival_time_trial(
     # This guarantees survival/freeplay UI startup is independent of API latency.
     env: Optional[MarioEnv] = None
     if infinite_mode:
-        env = MarioEnv(map_path=None, obs_mode="rgb", render_mode="human", fps=fps)
+        env = MarioEnv(
+            map_path=(map_path if map_path is not None else _default_preview_map_path()),
+            obs_mode="rgb",
+            render_mode="human",
+            fps=fps,
+        )
         env.reset()
 
     if infinite_mode:
@@ -2909,20 +2925,23 @@ def main() -> None:
             )
 
 
-def _actions_to_idx(actions: dict) -> int:
-    """Map a dict of pressed keys to a discrete action index."""
-    r = actions.get('right')
-    l = actions.get('left')
-    j = actions.get('jump')
-    run = actions.get('run')
-    if r and run and j:  return 7
-    if r and run:        return 6
-    if r and j:          return 4
-    if l and j:          return 5
-    if r:                return 1
-    if l:                return 2
-    if j:                return 3
-    return 0
+def _actions_to_idx(actions: dict, action_map: Optional[List[dict]] = None) -> int:
+    """Map pressed controls to the matching action, rejecting unsupported combinations."""
+    if action_map is None:
+        try:
+            from .env import ACTION_MAP_EXTENDED
+        except ImportError:
+            from env import ACTION_MAP_EXTENDED
+        action_map = ACTION_MAP_EXTENDED
+    pressed = frozenset(key for key, value in actions.items() if value)
+    reverse = {
+        frozenset(key for key, value in action.items() if value): index
+        for index, action in enumerate(action_map)
+    }
+    try:
+        return reverse[pressed]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported action combination: {sorted(pressed)}") from exc
 
 
 if __name__ == "__main__":

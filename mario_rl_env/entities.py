@@ -35,15 +35,24 @@ class Mario:
     running: bool = False
     jump_buffer: int = 0         # frames of buffered jump input
     coyote_time: int = 0         # frames of coyote time for jumps
+    previous_jump: bool = False
+    jump_speed_cap: float = 0.0
+    jump_gravity: float = 0.0
+    fall_gravity: float = 0.0
+    previous_down: bool = False
+    pipe_entry_latched: bool = False
+    pipe_lock_frames: int = 0
+    stomp_chain: int = 0
 
     state: MarioState = MarioState.SMALL
     invincible_frames: int = 0   # brief invincibility after taking damage
-    stomp_grace_frames: int = 0  # brief grace period after a stomp
+    stomp_grace_frames: int = 0
 
     # statistics this episode
     coins: int = 0
     score: int = 0
     kills: int = 0
+    lives: int = 3
 
     @property
     def w(self) -> int:
