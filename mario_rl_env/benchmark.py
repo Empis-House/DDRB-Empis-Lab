@@ -1,4 +1,4 @@
-"""Train on classic SMB stages and compare checkpoints on a shared ROM benchmark."""
+"""Train on fixed SMB domain levels and compare checkpoints on the local engine."""
 
 from __future__ import annotations
 
@@ -66,8 +66,6 @@ def _runtime_metadata() -> dict:
         "gymnasium": version("gymnasium"),
         "numpy": version("numpy"),
         "torch": version("torch"),
-        "gym_super_mario_bros": version("gym-super-mario-bros"),
-        "nes_py": version("nes-py"),
     }
 
 
@@ -106,7 +104,7 @@ def _evaluate_checkpoint(
     run_id = f"evaluation-{agent_name}-{uuid.uuid4()}"
     evaluation_stage = (
         "stage_1_classic_baseline"
-        if training_environment == "gym-super-mario-bros"
+        if training_environment == "local_mario_engine"
         else "stage_2_cross_origin"
     )
     active_snapshot = None
@@ -338,8 +336,8 @@ def compare_checkpoints(
         "training_environment_summaries": environment_summaries,
         "pairwise_differences": pairwise_differences,
         "limitations": [
-            "Both backends share actions, episode limits, reward shaping, and progress units; their native physics and level geometry differ.",
-            "The protocol uses one emulator frame per action and does not add frame stacking or frame skipping.",
+            "All benchmark stages use fixed maps from Super_Mario_Brothers_Maps/Domains in the local Mario engine.",
+            "The protocol uses one simulation step per action and does not add frame stacking or frame skipping.",
             "This comparison supports pixel-based DQN checkpoints with the shared eight-action output layer.",
         ],
     }
@@ -361,7 +359,7 @@ def compare_checkpoints(
     except ImportError:
         report["rliable"] = {
             "status": "unavailable",
-            "reason": "install requirements-benchmark.txt",
+            "reason": "install rliable from requirements.txt",
         }
     if experiment_store is not None:
         from .schema import two_stage_evaluation_report
@@ -407,7 +405,7 @@ def _train_classic(args: argparse.Namespace) -> None:
             "run_id": run_id,
             "seed": args.seed,
             "extra": {
-                "training_environment": "gym-super-mario-bros",
+                "training_environment": "local_mario_engine",
                 "stages": list(args.stages),
                 "benchmark_protocol": PROTOCOL_METADATA,
             },
@@ -422,7 +420,7 @@ def _train_classic(args: argparse.Namespace) -> None:
         run_id=run_id,
         config_hash=execution_config.config_hash(),
         metadata={
-            "training_environment": "gym-super-mario-bros",
+            "training_environment": "local_mario_engine",
             "stages": list(args.stages),
             "episodes": args.episodes,
             "batch_size": args.batch_size,
@@ -452,7 +450,7 @@ def _train_classic(args: argparse.Namespace) -> None:
         "schema_version": 1,
         "kind": "classic_level_training",
         "run_id": run_id,
-        "training_environment": "gym-super-mario-bros",
+        "training_environment": "local_mario_engine",
         "stages": list(args.stages),
         "episodes": args.episodes,
         "batch_size": args.batch_size,
@@ -491,11 +489,14 @@ def _train_classic(args: argparse.Namespace) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train against classic SMB stages and compare checkpoints on a common ROM benchmark"
+        description="Train against fixed SMB domain levels and compare checkpoints on the local engine"
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    train = commands.add_parser("train-classic", help="Train a fresh DQN on rotating classic SMB stages")
+    train = commands.add_parser(
+        "train-classic",
+        help="Train a fresh DQN on rotating fixed-domain stages (legacy command name)",
+    )
     train.add_argument("--agent", default="torch_dqn", choices=["torch_dqn"])
     train.add_argument("--stages", nargs="+", default=list(DEFAULT_STAGES))
     train.add_argument("--episodes", type=int, default=500)
@@ -507,7 +508,10 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--schema-store", default="checkpoints/experiments.sqlite3")
     train.add_argument("--render", action="store_true")
 
-    compare = commands.add_parser("compare", help="Evaluate models from different training environments on classic stages")
+    compare = commands.add_parser(
+        "compare",
+        help="Evaluate models from different training environments on fixed-domain stages",
+    )
     compare.add_argument(
         "--model",
         action="append",

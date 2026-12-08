@@ -140,7 +140,7 @@ def compute_rliable_metrics(
         from rliable import metrics
     except ImportError as exc:
         raise ImportError(
-            "rliable metrics require the optional package; install requirements-benchmark.txt"
+            "rliable metrics require the optional package; install rliable from requirements.txt"
         ) from exc
     if isinstance(scores, dict):
         score_dict = {

@@ -1,11 +1,11 @@
-"""Shared experimental protocol for custom and NES-backed Mario environments."""
+"""Shared protocol for local and legacy NES-compatible Mario environments."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-from importlib import import_module
+from pathlib import Path
 from typing import Any, Optional
 
 import gymnasium as gym
@@ -38,6 +38,8 @@ GYM_JOYPAD_ACTIONS = (
     ("right", "A", "B"),
 )
 
+DOMAINS_ROOT = Path(__file__).resolve().parents[1] / "Super_Mario_Brothers_Maps" / "Domains"
+
 PROTOCOL_METADATA = {
     "name": PROTOCOL_VERSION,
     "action_meanings": list(ACTION_MEANINGS),
@@ -57,8 +59,8 @@ class BenchmarkProtocolWrapper(gym.Wrapper):
     """Normalize actions' experiment metrics while retaining backend physics.
 
     The wrapper uses horizontal tile widths as the common progress unit:
-    custom-engine tiles are 64 px wide; NES tiles are 16 px wide. It does not
-    change either environment's movement, collision, enemy, or level rules.
+    local-engine tiles are 64 px wide; NES tiles are 16 px wide. It does not
+    change an environment's movement, collision, enemy, or level rules.
     """
 
     def __init__(
@@ -73,7 +75,7 @@ class BenchmarkProtocolWrapper(gym.Wrapper):
         level_id: Optional[str] = None,
     ) -> None:
         super().__init__(env)
-        if backend not in {"custom", "nes"}:
+        if backend not in {"custom", "local", "nes"}:
             raise ValueError(f"Unsupported benchmark backend: {backend}")
         if not hasattr(env.action_space, "n") or env.action_space.n != len(ACTION_MEANINGS):
             raise ValueError(
@@ -229,10 +231,10 @@ class BenchmarkProtocolWrapper(gym.Wrapper):
 
     @property
     def _pixels_per_tile(self) -> int:
-        return 64 if self.backend == "custom" else 16
+        return 16 if self.backend == "nes" else 64
 
     def _read_x_position(self, info: dict) -> float:
-        key = "mario_x" if self.backend == "custom" else "x_pos"
+        key = "x_pos" if self.backend == "nes" else "mario_x"
         if key not in info:
             raise KeyError(
                 f"{self.backend} environment info is missing required progress field {key!r}"
@@ -272,24 +274,38 @@ def make_classic_env(
     render_mode: Optional[str] = None,
     seed: Optional[int] = None,
 ) -> BenchmarkProtocolWrapper:
-    if not re.fullmatch(r"\d+-\d+", stage):
-        raise ValueError(f"Stage must have the form WORLD-STAGE, got {stage!r}")
+    if re.fullmatch(r"\d+-\d+", stage):
+        filename = f"mario-{stage}.txt"
+    elif re.fullmatch(r"gen-n-\d+_\d+", stage):
+        filename = f"{stage}.txt"
+    else:
+        raise ValueError(
+            f"Stage must have the form WORLD-STAGE or gen-n-WORLD_LEVEL, got {stage!r}"
+        )
 
-    try:
-        import_module("gym_super_mario_bros")  # Registers the package's Gymnasium IDs.
-        joypad_space = import_module("nes_py.wrappers")
-    except ImportError as exc:
-        raise RuntimeError(
-            "Classic-level benchmarking requires the optional gym-super-mario-bros "
-            "and nes-py dependencies. Install requirements-benchmark.txt with Python 3.13+."
-        ) from exc
+    manifest_path = DOMAINS_ROOT / "domains_manifest.json"
+    with manifest_path.open(encoding="utf-8") as manifest_file:
+        domains = json.load(manifest_file)
+    matches = [
+        (domain, filename)
+        for domain, files in domains.items()
+        if filename in files
+    ]
+    if len(matches) != 1:
+        raise FileNotFoundError(
+            f"Expected exactly one fixed-domain map for stage {stage!r} in {manifest_path}"
+        )
+    domain, map_filename = matches[0]
+    map_path = DOMAINS_ROOT / domain / map_filename
+    if not map_path.is_file():
+        raise FileNotFoundError(f"Fixed-domain map does not exist: {map_path}")
 
-    env = gym.make(f"SuperMarioBros-{stage}-v0", render_mode=render_mode)
-    env = joypad_space.JoypadSpace(env, [list(action) for action in GYM_JOYPAD_ACTIONS])
+    from .env import MarioEnv
+
+    env = MarioEnv(map_path=str(map_path), render_mode=render_mode)
     return BenchmarkProtocolWrapper(
         env,
-        backend="nes",
+        backend="local",
         seed=seed,
-        auto_render=render_mode == "human",
-        level_id=f"SuperMarioBros-{stage}-v0",
+        level_id=f"domains:{domain}/{map_filename}",
     )

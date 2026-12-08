@@ -19,6 +19,8 @@ from .storage import SQLiteExperimentStore
 
 def backend_name(env: Any) -> str:
     backend = getattr(env, "backend", None)
+    if backend == "local":
+        return "local_mario_engine"
     if backend == "nes":
         return "gym-super-mario-bros"
     if backend == "custom":
@@ -28,7 +30,7 @@ def backend_name(env: Any) -> str:
 
 def runtime_versions() -> dict[str, str]:
     versions: dict[str, str] = {}
-    for package in ("gymnasium", "numpy", "torch", "gym-super-mario-bros"):
+    for package in ("gymnasium", "numpy", "torch"):
         try:
             versions[package] = version(package)
         except PackageNotFoundError:
@@ -115,10 +117,15 @@ def _level_for_episode(env: Any, info: dict[str, Any], run_id: str, episode_inde
     raw_env = getattr(env, "unwrapped", env)
     tilemap = getattr(raw_env, "_tilemap_source", None)
     if tilemap is not None and getattr(tilemap, "tiles", None) is not None:
+        source_type = (
+            "handcrafted"
+            if str(level_id or "").startswith("domains:")
+            else "pcg_qd_map_elites" if level_id else "handcrafted"
+        )
         return Level.from_tilemap(
             tilemap.tiles,
             origin=LevelOrigin(
-                source_type="pcg_qd_map_elites" if level_id else "handcrafted",
+                source_type=source_type,
                 instance_id=str(level_id) if level_id else None,
             ),
         )
