@@ -59,12 +59,6 @@ _BLANK = "-"
 
 _POOL = 2                    # 16x16 tile -> 8x8 descriptor cells (tolerates 1px shifts)
 _COLOR_TOLERANCE = 6         # per-channel tolerance when comparing with the background
-_GRAY_BLOCK_MIN_PIXELS = _TILE_SIZE * _TILE_SIZE // 2
-_LAVA_RGB = (216, 40, 0)
-_LAVA_MIN_PIXELS = _TILE_SIZE * _TILE_SIZE // 2
-_FIRE_BAR_ORIGIN_RGB = (200, 76, 12)
-_FIRE_BAR_ORIGIN_MIN_PIXELS = 100
-_FIRE_BAR_JUNCTION_MIN_PIXELS = 15
 
 # Relative weight of every descriptor block.  The squared distance between two
 # tiles is  sum_b  weight_b**2 * MSE_b,  so distances live roughly in [0, 1].
@@ -165,61 +159,6 @@ def _tile_descriptors(tiles: np.ndarray, backgrounds: np.ndarray) -> np.ndarray:
     }
     blocks = [_pool(planes[name]) * (FEATURE_WEIGHTS[name] / np.sqrt(cells)) for name in planes]
     return np.concatenate(blocks, axis=1).astype(np.float32)
-
-
-def _gray_block_mask(tiles: np.ndarray) -> np.ndarray:
-    """Return cells with at least half their pixels in visible grayscale."""
-    channels = tiles.astype(np.int16)
-    grayscale = (
-        (channels.max(axis=-1) - channels.min(axis=-1) <= 10)
-        & (channels.max(axis=-1) > 50)
-    )
-    return grayscale.sum(axis=(2, 3)) >= _GRAY_BLOCK_MIN_PIXELS
-
-
-def _fire_bar_origin_mask(tiles: np.ndarray) -> np.ndarray:
-    """Find fire-bar anchor tiles in both orange-block and gray-wall palettes."""
-    origin_pixels = np.all(tiles == _FIRE_BAR_ORIGIN_RGB, axis=-1).sum(axis=(2, 3))
-    origins = origin_pixels >= _FIRE_BAR_ORIGIN_MIN_PIXELS
-
-    channels = tiles.astype(np.int16)
-    grayscale_pixels = (
-        (channels.max(axis=-1) - channels.min(axis=-1) <= 10)
-        & (channels.max(axis=-1) > 50)
-    ).sum(axis=(2, 3))
-    red, green, blue = channels[..., 0], channels[..., 1], channels[..., 2]
-    orange_pixels = (
-        (red > 150) & (green > 40) & (green < 200) & (blue < 100)
-    ).sum(axis=(2, 3))
-    junctions = (
-        (grayscale_pixels >= _GRAY_BLOCK_MIN_PIXELS)
-        & (orange_pixels >= _FIRE_BAR_JUNCTION_MIN_PIXELS)
-    )
-
-    height, width = origins.shape
-    padded_origins = np.pad(origins, ((1, 1), (2, 2)))
-    near_origin = np.zeros_like(origins)
-    for dy in range(3):
-        for dx in range(5):
-            near_origin |= padded_origins[dy:dy + height, dx:dx + width]
-    junctions &= ~near_origin
-
-    junction_origins = np.zeros_like(origins)
-    for y, x in np.argwhere(junctions):
-        y0, y1 = max(0, y - 1), min(height, y + 2)
-        x0, x1 = max(0, x - 1), min(width, x + 2)
-        nearby = junctions[y0:y1, x0:x1]
-        scores = orange_pixels[y0:y1, x0:x1]
-        best_score = scores[nearby].max()
-        best_cells = np.argwhere(nearby & (scores == best_score))
-        best_cell = min(
-            ((int(yy + y0), int(xx + x0)) for yy, xx in best_cells),
-            key=lambda cell: (cell[0], cell[1]),
-        )
-        if best_cell == (int(y), int(x)):
-            junction_origins[y, x] = True
-
-    return origins | junction_origins
 
 
 def _unique_rows(rows: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -386,12 +325,40 @@ def _classify_grid(tiles: np.ndarray, bank: _Bank) -> _Prediction:
 # Public API
 # ---------------------------------------------------------------------------
 
+def _write_review(stem: str, prediction: _Prediction, top_n: int) -> Path:
+    """Write the least certain tiles (ratio test d1/d2, worst first) to a CSV."""
+    ys, xs = np.indices(prediction.label.shape)
+    d1 = prediction.distance.ravel()
+    d2 = prediction.runner_up_distance.ravel()
+    ratio = np.ones_like(d1)
+    positive = d2 > 1e-9
+    ratio[positive] = d1[positive] / d2[positive]
+
+    table = pd.DataFrame(
+        {
+            "level": stem,
+            "x": xs.ravel(),
+            "text_row": ys.ravel() + _IMAGE_ROW_OFFSET,
+            "predicted": prediction.label.ravel(),
+            "runner_up": prediction.runner_up.ravel(),
+            "distance": d1.round(4),
+            "runner_up_distance": d2.round(4),
+            "ratio": ratio.round(4),
+        }
+    )
+    table = table[table["ratio"] > 0].sort_values("ratio", ascending=False).head(top_n)
+    _REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    review_path = _REVIEW_DIR / f"{stem}.csv"
+    table.to_csv(review_path, index=False)
+    return review_path
+
 
 def process_original_levels(
     source_dir: Optional[Path] = None,
     overwrite: bool = False,
     max_distance: Optional[float] = None,
     unknown_char: str = _BLANK,
+    write_review: bool = True,
     review_top_n: int = 100,
 ) -> List[Path]:
     """Convert PNGs in ``Original`` into text levels in ``Processed/No_Checked``.
@@ -399,10 +366,8 @@ def process_original_levels(
     Works for palettes/themes that are absent from the labelled corpus because
     tiles are compared through palette-invariant descriptors (see module doc).
     PNG rows align one row below the text grid and outputs keep the 14-row
-    format.  N-4 levels retain the bottom image rows so lava pits are included;
-    their fire-bar origins are labelled ``F`` and lava remains blank.  When a
-    PNG has a processed counterpart, that text file is excluded from the
-    reference bank so the result is an honest out-of-sample conversion.
+    format.  When a PNG has a processed counterpart, that text file is excluded
+    from the reference bank so the result is an honest out-of-sample conversion.
 
     Args:
         source_dir: Directory of PNG images. Defaults to ``Original``.
@@ -443,18 +408,15 @@ def process_original_levels(
         if output_path.exists() and not overwrite:
             continue
 
-        is_n4 = image_path.stem.startswith("mario-") and image_path.stem.endswith("-4")
         tiles = _read_tiles(image_path)
-        if is_n4 and tiles.shape[0] > _EXPECTED_ROWS:
-            tiles = tiles[-_EXPECTED_ROWS:]
-        elif tiles.shape[0] != _EXPECTED_ROWS:
+        if tiles.shape[0] != _EXPECTED_ROWS:
             warnings.warn(
                 f"{image_path.name}: {tiles.shape[0]} tile rows found, "
                 f"{_EXPECTED_ROWS} expected; check the vertical alignment "
                 f"(rows beyond {_EXPECTED_ROWS} are ignored).",
                 stacklevel=2,
             )
-            tiles = tiles[:_EXPECTED_ROWS]
+        tiles = tiles[:_EXPECTED_ROWS]
 
         bank = (
             _make_bank(labeled_levels, excluded_stems={image_path.stem})
@@ -467,24 +429,16 @@ def process_original_levels(
         if max_distance is not None:
             characters = np.where(prediction.distance > max_distance, unknown_char, characters)
 
-        if is_n4:
-            gray_blocks = _gray_block_mask(tiles)
-            characters = characters.copy()
-            characters[gray_blocks & np.isin(characters, ("S", "?"))] = "X"
-
-            characters[_fire_bar_origin_mask(tiles)] = "F"
-
-            lava_pixels = np.all(tiles == _LAVA_RGB, axis=-1).sum(axis=(2, 3))
-            characters[lava_pixels >= _LAVA_MIN_PIXELS] = _BLANK
-
         output_rows = np.full((_LEVEL_HEIGHT, tiles.shape[1]), _BLANK, dtype="<U1")
         output_rows[_IMAGE_ROW_OFFSET: _IMAGE_ROW_OFFSET + characters.shape[0]] = characters
         output_path.write_text(
             "\n".join("".join(row) for row in output_rows) + "\n", encoding="utf-8"
         )
         written_paths.append(output_path)
-        
-    warnings.warn("¡¡¡SO IMPORTANT!!!: process_original_levels is a support function which is no robust, every level should be checked manually")
+
+        if write_review:
+            _write_review(image_path.stem, prediction, review_top_n)
+
     return written_paths
 
 
