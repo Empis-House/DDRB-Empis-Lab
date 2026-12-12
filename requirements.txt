@@ -13,7 +13,6 @@ torchvision
 tensordict
 torchrl
 pillow
-#benchmarking
-gym-super-mario-bros==9.1.0
+# Benchmarking metrics
 rliable
 pandas<3.0

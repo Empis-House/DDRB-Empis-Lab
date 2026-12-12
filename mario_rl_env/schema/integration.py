@@ -117,11 +117,16 @@ def _level_for_episode(env: Any, info: dict[str, Any], run_id: str, episode_inde
     raw_env = getattr(env, "unwrapped", env)
     tilemap = getattr(raw_env, "_tilemap_source", None)
     if tilemap is not None and getattr(tilemap, "tiles", None) is not None:
-        source_type = (
-            "handcrafted"
-            if str(level_id or "").startswith("domains:")
-            else "pcg_qd_map_elites" if level_id else "handcrafted"
-        )
+        if str(level_id or "").startswith("domains:"):
+            return Level(
+                level_id=str(level_id),
+                classic_stage_ref={"game": "SuperMarioBros", "id": str(level_id)},
+                origin=LevelOrigin(
+                    source_type="handcrafted",
+                    instance_id=str(level_id),
+                ),
+            )
+        source_type = "pcg_qd_map_elites" if level_id else "handcrafted"
         return Level.from_tilemap(
             tilemap.tiles,
             origin=LevelOrigin(

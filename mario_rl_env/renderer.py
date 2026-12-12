@@ -216,9 +216,11 @@ class Renderer:
             self._screen = pygame.display.set_mode((window_w, window_h), pygame.RESIZABLE)
             pygame.display.set_caption("Mario RL")
         self._surface = pygame.Surface((SCREEN_W, SCREEN_H))
-        self._font = pygame.font.SysFont("consolas", 15, bold=True)
-        self._font_small = pygame.font.SysFont("consolas", 13)
-        self._font_overlay = pygame.font.SysFont("consolas", 18, bold=True)
+        self._font = pygame.font.Font(None, 15)
+        self._font.set_bold(True)
+        self._font_small = pygame.font.Font(None, 13)
+        self._font_overlay = pygame.font.Font(None, 18)
+        self._font_overlay.set_bold(True)
         self._clock = pygame.time.Clock()
         _init_tile_sprite_map()
         self._initialised = True
@@ -566,7 +568,8 @@ def _darken(color: Tuple, factor: float) -> Tuple:
 def _blit_char(surf: "pygame.Surface", char: str,
                tx: int, ty: int, color, size: int) -> None:
     try:
-        font = pygame.font.SysFont("monospace", size - 4, bold=True)
+        font = pygame.font.Font(None, size - 4)
+        font.set_bold(True)
         label = font.render(char, True, color)
         surf.blit(label, (tx + (size - label.get_width()) // 2,
                           ty + (size - label.get_height()) // 2))

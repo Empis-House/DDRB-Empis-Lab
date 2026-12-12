@@ -176,7 +176,7 @@ class TileMap:
 def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
     """
     Load a tile map from one of:
-      - filepath (str): comma-separated .txt file path
+      - filepath (str): comma-separated cells or one tile character per column
       - pandas.DataFrame: grid of tile characters (rows × cols)
       - TileMap: returned as-is (clone)
 
@@ -214,7 +214,7 @@ def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
             line = line.strip()
             if not line:
                 continue
-            cells = line.split(",")
+            cells = line.split(",") if "," in line else list(line)
             row_tiles: List[int] = []
             for col_idx, cell in enumerate(cells):
                 cell = cell.strip()
