@@ -5,10 +5,12 @@ Tile legend (characters in the .txt file):
   -   AIR            (passable, empty)
     o   COIN           (collectable, passable)
   X   GROUND         (solid)
-    S/B/b BRICK        (solid, breakable by big Mario)
-  Q   QUESTION BLOCK (solid, yields coin on first hit)
-  ?   QUESTION BLOCK (same)
-  E   ENEMY SPAWN    (Goomba spawn position; tile is AIR)
+    S   BRICK          (solid, breakable by big Mario)
+    Q   QUESTION BLOCK (solid, yields coin on first hit)
+    ?   QUESTION BLOCK (solid, yields a Super Mushroom on first hit)
+  E   ENEMY SPAWN    (Goomba or Piranha Plant, depending on the tile below)
+  K   KOOPA SPAWN    (green/red on a platform, flying without one)
+  B/b CANNON HEAD/BODY (solid; B fires Bullet Bills)
   <   PIPE_TOP_LEFT  (solid)
   >   PIPE_TOP_RIGHT (solid)
   [   PIPE_LEFT      (solid)
@@ -44,6 +46,16 @@ class TileType(IntEnum):
     PIPE_BLUE_TOP_RIGHT = 15
     PIPE_BLUE_LEFT      = 16
     PIPE_BLUE_RIGHT     = 17
+    QUESTION_MUSHROOM   = 18
+    CANNON_BODY        = 19
+    CANNON_HEAD        = 20
+
+
+@dataclass(frozen=True)
+class EnemySpawn:
+    col: int
+    row: int
+    kind: str
 
 
 # Character → TileType mapping
@@ -52,10 +64,10 @@ CHAR_TO_TILE: dict[str, TileType] = {
     'o': TileType.COIN,
     'X': TileType.GROUND,
     'S': TileType.BRICK,
-    'B': TileType.BRICK,
-    'b': TileType.BRICK,
+    'B': TileType.CANNON_HEAD,
+    'b': TileType.CANNON_BODY,
     'Q': TileType.QUESTION,
-    '?': TileType.QUESTION,
+    '?': TileType.QUESTION_MUSHROOM,
     'E': TileType.AIR,          # enemy spawn; handled separately
     '<': TileType.PIPE_TOP_LEFT,
     '>': TileType.PIPE_TOP_RIGHT,
@@ -75,7 +87,33 @@ SOLID_TILES: Set[TileType] = {
     TileType.GROUND,
     TileType.BRICK,
     TileType.QUESTION,
+    TileType.QUESTION_MUSHROOM,
     TileType.QUESTION_USED,
+    TileType.PIPE_TOP_LEFT,
+    TileType.PIPE_TOP_RIGHT,
+    TileType.PIPE_LEFT,
+    TileType.PIPE_RIGHT,
+    TileType.PIPE_RED_TOP_LEFT,
+    TileType.PIPE_RED_TOP_RIGHT,
+    TileType.PIPE_RED_LEFT,
+    TileType.PIPE_RED_RIGHT,
+    TileType.PIPE_BLUE_TOP_LEFT,
+    TileType.PIPE_BLUE_TOP_RIGHT,
+    TileType.PIPE_BLUE_LEFT,
+    TileType.PIPE_BLUE_RIGHT,
+    TileType.CANNON_BODY,
+    TileType.CANNON_HEAD,
+}
+
+PLATFORM_TILES: Set[TileType] = {
+    TileType.GROUND,
+    TileType.BRICK,
+    TileType.QUESTION,
+    TileType.QUESTION_MUSHROOM,
+    TileType.QUESTION_USED,
+}
+
+PIPE_TILES: Set[TileType] = {
     TileType.PIPE_TOP_LEFT,
     TileType.PIPE_TOP_RIGHT,
     TileType.PIPE_LEFT,
@@ -90,8 +128,11 @@ SOLID_TILES: Set[TileType] = {
     TileType.PIPE_BLUE_RIGHT,
 }
 
-# Tiles that yield a coin when hit from below
-HITTABLE_TILES: Set[TileType] = {TileType.QUESTION}
+# Question blocks that activate when hit from below
+HITTABLE_TILES: Set[TileType] = {
+    TileType.QUESTION,
+    TileType.QUESTION_MUSHROOM,
+}
 
 
 @dataclass
@@ -103,6 +144,7 @@ class TileMap:
     height: int                               # rows
     # mutable state for question blocks already activated
     used_blocks: Set[Tuple[int, int]] = field(default_factory=set)
+    enemy_entities: List[EnemySpawn] | None = None
 
     @property
     def pixel_width(self) -> int:
@@ -127,6 +169,9 @@ class TileMap:
             enemy_spawns=list(self.enemy_spawns),
             width=self.width,
             height=self.height,
+            enemy_entities=(
+                None if self.enemy_entities is None else list(self.enemy_entities)
+            ),
         )
 
     # ── helpers ───────────────────────────────────────────────────────────────
@@ -153,6 +198,14 @@ class TileMap:
             self.used_blocks.add((col, row))
             return True
         return False
+
+    def activate_mushroom_block(self, col: int, row: int) -> bool:
+        """Convert a mushroom question block to a used block once."""
+        if self.get(col, row) != TileType.QUESTION_MUSHROOM:
+            return False
+        self.tiles[row, col] = TileType.QUESTION_USED
+        self.used_blocks.add((col, row))
+        return True
 
     def break_brick(self, col: int, row: int) -> bool:
         """
@@ -188,6 +241,7 @@ def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
 
     rows: List[List[int]] = []
     enemy_spawns: List[Tuple[int, int]] = []
+    markers: List[Tuple[int, int, str]] = []
 
     # If a DataFrame, iterate its rows
     if isinstance(source, pd.DataFrame):
@@ -196,10 +250,12 @@ def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
             cells = [str(x).strip() for x in df.iloc[row_idx].tolist()]
             if not any(cells):
                 continue
+            row_idx = len(rows)
             row_tiles: List[int] = []
             for col_idx, cell in enumerate(cells):
-                if cell == "E":
+                if cell in ("E", "K"):
                     enemy_spawns.append((col_idx, row_idx))
+                    markers.append((col_idx, row_idx, cell))
                     row_tiles.append(int(TileType.AIR))
                 else:
                     row_tiles.append(int(CHAR_TO_TILE.get(cell, TileType.AIR)))
@@ -210,16 +266,18 @@ def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
         filepath = str(source)
         with open(filepath, "r") as fh:
             raw_lines = fh.readlines()
-        for row_idx, line in enumerate(raw_lines):
+        for line in raw_lines:
             line = line.strip()
             if not line:
                 continue
+            row_idx = len(rows)
             cells = line.split(",") if "," in line else list(line)
             row_tiles: List[int] = []
             for col_idx, cell in enumerate(cells):
                 cell = cell.strip()
-                if cell == "E":
+                if cell in ("E", "K"):
                     enemy_spawns.append((col_idx, row_idx))
+                    markers.append((col_idx, row_idx, cell))
                     row_tiles.append(int(TileType.AIR))
                 else:
                     row_tiles.append(int(CHAR_TO_TILE.get(cell, TileType.AIR)))
@@ -233,9 +291,45 @@ def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
         r.extend([int(TileType.AIR)] * (max_cols - len(r)))
 
     tiles = np.array(rows, dtype=np.int8)
+    platform_rows = [
+        row for row in range(len(rows))
+        if any(TileType(int(tile)) in PLATFORM_TILES for tile in tiles[row])
+    ]
+    ground_row = max(platform_rows, default=-1)
+    enemy_entities: List[EnemySpawn] = []
+    for col, row, marker in markers:
+        kind: str | None = None
+        if marker == "E":
+            below = (
+                TileType(int(tiles[row + 1, col]))
+                if row + 1 < len(rows) else TileType.AIR
+            )
+            if below in PLATFORM_TILES:
+                kind = "goomba"
+            elif below in PIPE_TILES:
+                kind = "piranha"
+        else:
+            support_row = next(
+                (
+                    candidate
+                    for candidate in range(row + 1, min(row + 4, len(rows)))
+                    if TileType(int(tiles[candidate, col])) in PLATFORM_TILES
+                ),
+                None,
+            )
+            if support_row is None:
+                kind = "flying_koopa"
+            elif support_row == ground_row:
+                kind = "green_koopa"
+            else:
+                kind = "red_koopa"
+        if kind is not None:
+            enemy_entities.append(EnemySpawn(col, row, kind))
+
     return TileMap(
         tiles=tiles,
         enemy_spawns=enemy_spawns,
         width=max_cols,
         height=len(rows),
+        enemy_entities=enemy_entities,
     )

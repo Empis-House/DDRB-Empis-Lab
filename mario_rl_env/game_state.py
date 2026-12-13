@@ -1,7 +1,7 @@
 """
 game_state.py – Complete mutable world state for one episode.
 
-GameState holds Mario, all active Goombas, the TileMap copy,
+GameState holds Mario, active enemies and power-ups, the TileMap copy,
 step counter, etc.  The ``step()`` method advances the simulation
 one frame given a dict of pressed actions.
 """
@@ -13,26 +13,48 @@ from typing import List, Optional, Tuple
 
 try:
     from .constants import (
-        TILE_SIZE, SCREEN_W, PhysicsProfile, get_physics_profile,
+        TILE_SIZE, SCREEN_W, MUSHROOM_W, MUSHROOM_H,
+        BULLET_BILL_W, BULLET_BILL_H, BULLET_BILL_COOLDOWN,
+        BULLET_BILL_SPEED, KOOPA_SHELL_SPEED,
+        PhysicsProfile, get_physics_profile,
         REWARD_PER_TILE_RIGHT, REWARD_PER_TILE_LEFT,
-        REWARD_KILL_ENEMY, REWARD_COIN, REWARD_DEATH,
+        REWARD_KILL_ENEMY, REWARD_COIN, REWARD_MUSHROOM, REWARD_DEATH,
         REWARD_WIN, REWARD_TIME_STEP,
         MAX_STEPS_PER_EPISODE, HORIZONTAL_STUCK_STEPS,
     )
-    from .tilemap import TileMap, parse_tilemap
-    from .entities import Mario, Goomba, MarioState, GoombaState
-    from .physics import move_mario, move_goomba, check_mario_goomba
+    from .tilemap import TileMap, TileType, parse_tilemap
+    from .entities import (
+        Mario, Goomba, Mushroom, Koopa, GreenKoopa, RedKoopa, FlyingKoopa,
+        KoopaState, PiranhaPlant, CannonHead, BulletBill, MarioState,
+        GoombaState,
+    )
+    from .physics import (
+        move_mario, move_goomba, move_koopa, move_piranha_plant,
+        move_bullet_bill, move_mushroom, check_mario_goomba,
+        check_mario_enemy, try_grow_mario,
+    )
 except ImportError:
     from constants import (
-        TILE_SIZE, SCREEN_W, PhysicsProfile, get_physics_profile,
+        TILE_SIZE, SCREEN_W, MUSHROOM_W, MUSHROOM_H,
+        BULLET_BILL_W, BULLET_BILL_H, BULLET_BILL_COOLDOWN,
+        BULLET_BILL_SPEED, KOOPA_SHELL_SPEED,
+        PhysicsProfile, get_physics_profile,
         REWARD_PER_TILE_RIGHT, REWARD_PER_TILE_LEFT,
-        REWARD_KILL_ENEMY, REWARD_COIN, REWARD_DEATH,
+        REWARD_KILL_ENEMY, REWARD_COIN, REWARD_MUSHROOM, REWARD_DEATH,
         REWARD_WIN, REWARD_TIME_STEP,
         MAX_STEPS_PER_EPISODE, HORIZONTAL_STUCK_STEPS,
     )
-    from tilemap import TileMap, parse_tilemap
-    from entities import Mario, Goomba, MarioState, GoombaState
-    from physics import move_mario, move_goomba, check_mario_goomba
+    from tilemap import TileMap, TileType, parse_tilemap
+    from entities import (
+        Mario, Goomba, Mushroom, Koopa, GreenKoopa, RedKoopa, FlyingKoopa,
+        KoopaState, PiranhaPlant, CannonHead, BulletBill, MarioState,
+        GoombaState,
+    )
+    from physics import (
+        move_mario, move_goomba, move_koopa, move_piranha_plant,
+        move_bullet_bill, move_mushroom, check_mario_goomba,
+        check_mario_enemy, try_grow_mario,
+    )
 
 
 @dataclass
@@ -59,6 +81,11 @@ class GameState:
     tilemap: TileMap = field(init=False)  # per-episode clone
     mario: Mario = field(init=False)
     goombas: List[Goomba] = field(init=False, default_factory=list)
+    koopas: List[Koopa] = field(init=False, default_factory=list)
+    piranha_plants: List[PiranhaPlant] = field(init=False, default_factory=list)
+    cannons: List[CannonHead] = field(init=False, default_factory=list)
+    bullet_bills: List[BulletBill] = field(init=False, default_factory=list)
+    mushrooms: List[Mushroom] = field(init=False, default_factory=list)
 
     step_count: int = field(init=False, default=0)
     total_reward: float = field(init=False, default=0.0)
@@ -81,6 +108,16 @@ class GameState:
         self.tilemap = self.tilemap_source.clone()
         self.mario = self._spawn_mario()
         self.goombas = self._spawn_goombas()
+        self.koopas = self._spawn_koopas()
+        self.piranha_plants = self._spawn_piranha_plants()
+        self.cannons = [
+            CannonHead(col, row)
+            for row in range(self.tilemap.height)
+            for col in range(self.tilemap.width)
+            if self.tilemap.get(col, row) == TileType.CANNON_HEAD
+        ]
+        self.bullet_bills = []
+        self.mushrooms = []
         self.step_count = 0
         self.total_reward = 0.0
         self.done = False
@@ -116,7 +153,35 @@ class GameState:
         events = move_mario(
             self.mario, self.tilemap, actions, self.physics_profile, self.cam_x
         )
+        if events.get('hit_normal') is not None:
+            info['hit_normal'] = events['hit_normal']
         self._advance_camera()
+
+        mushroom_block = events.get('mushroom_block')
+        if mushroom_block is not None:
+            col, row = mushroom_block
+            self.mushrooms.append(Mushroom(
+                x=col * TILE_SIZE + (TILE_SIZE - MUSHROOM_W) / 2,
+                y=row * TILE_SIZE - MUSHROOM_H,
+                vx=self.physics_profile.goomba_speed,
+            ))
+        for mushroom in self.mushrooms:
+            move_mushroom(mushroom, self.tilemap, self.physics_profile)
+            if (
+                mushroom.active
+                and self.mario.x < mushroom.x + mushroom.w
+                and self.mario.x + self.mario.w > mushroom.x
+                and self.mario.y < mushroom.y + mushroom.h
+                and self.mario.y + self.mario.h > mushroom.y
+            ):
+                reward += REWARD_MUSHROOM * (
+                    2 if self.mario.state == MarioState.BIG else 1
+                )
+                if self.mario.state == MarioState.SMALL:
+                    try_grow_mario(self.mario, self.tilemap)
+                mushroom.active = False
+                info['mushroom_collected'] = True
+        self.mushrooms = [mushroom for mushroom in self.mushrooms if mushroom.active]
 
         # Activate goombas when they enter the visible viewport so they
         # remain idle until the player can see them. This prevents enemies
@@ -140,6 +205,49 @@ class GameState:
             if g.state != GoombaState.DEAD:
                 move_goomba(g, self.tilemap, self.physics_profile)
 
+        for koopa in self.koopas:
+            if (
+                not koopa.is_alive()
+                or koopa.x + koopa.w <= self.cam_x
+                or koopa.y > self.tilemap.pixel_height
+            ):
+                koopa.state = KoopaState.DEAD
+                continue
+            if koopa.state == KoopaState.WALKING and koopa.vx == 0 and (
+                koopa.x + koopa.w >= self.cam_x
+                and koopa.x <= self.cam_x + SCREEN_W
+            ):
+                koopa.vx = -self.physics_profile.goomba_speed
+            move_koopa(koopa, self.tilemap, self.physics_profile)
+
+        for plant in self.piranha_plants:
+            move_piranha_plant(plant, self.mario)
+
+        for cannon in self.cannons:
+            if cannon.cooldown > 0:
+                cannon.cooldown -= 1
+            if cannon.cooldown == 0:
+                cannon_left = cannon.col * TILE_SIZE
+                cannon_top = cannon.row * TILE_SIZE
+                mario_near = (
+                    self.mario.x < cannon_left + TILE_SIZE + 2
+                    and self.mario.x + self.mario.w > cannon_left - 2
+                    and self.mario.y < cannon_top + TILE_SIZE
+                    and self.mario.y + self.mario.h > cannon_top
+                )
+                if mario_near:
+                    cannon.cooldown = 1
+                    continue
+                self.bullet_bills.append(BulletBill(
+                    x=float(cannon_left - BULLET_BILL_W),
+                    y=float(cannon_top + (TILE_SIZE - BULLET_BILL_H) / 2),
+                    vx=-BULLET_BILL_SPEED,
+                ))
+                cannon.cooldown = BULLET_BILL_COOLDOWN
+
+        for bullet in self.bullet_bills:
+            move_bullet_bill(bullet, self.tilemap)
+
         # ── Enemy interactions ────────────────────────────────────────────
         if events['landed']:
             self.mario.stomp_chain = 0
@@ -159,6 +267,54 @@ class GameState:
             elif result == 'hit':
                 hit_any = True
 
+        for koopa in self.koopas:
+            result = check_mario_enemy(
+                self.mario, koopa, events['pre_move_bottom'], events['pre_move_vy']
+            )
+            if result == 'stomp':
+                if koopa.state == KoopaState.SHELL:
+                    koopa.vx = 0.0
+                elif isinstance(koopa, FlyingKoopa) and koopa.wings:
+                    koopa.wings = False
+                    koopa.vy = 0.0
+                    koopa.on_ground = False
+                    koopa.origin_y = None
+                else:
+                    koopa.state = KoopaState.SHELL
+                    koopa.vx = 0.0
+                    koopa.vy = 0.0
+                info['stomped_koopa'] = True
+                stomped_any = True
+            elif result == 'hit':
+                if koopa.state == KoopaState.SHELL and koopa.vx == 0:
+                    koopa.vx = (
+                        KOOPA_SHELL_SPEED
+                        if self.mario.cx < koopa.cx
+                        else -KOOPA_SHELL_SPEED
+                    )
+                    info['kicked_shell'] = True
+                else:
+                    hit_any = True
+
+        for plant in self.piranha_plants:
+            if check_mario_enemy(
+                self.mario, plant, events['pre_move_bottom'],
+                events['pre_move_vy'], can_stomp=False,
+            ) == 'hit':
+                hit_any = True
+
+        for bullet in self.bullet_bills:
+            result = check_mario_enemy(
+                self.mario, bullet, events['pre_move_bottom'], events['pre_move_vy']
+            )
+            if result == 'stomp':
+                bullet.active = False
+                reward += self._register_enemy_kill()
+                info['stomped_bullet_bill'] = True
+                stomped_any = True
+            elif result == 'hit':
+                hit_any = True
+
         if stomped_any:
             if self.mario.state != MarioState.DEAD:
                 self.mario.vy = self.physics_profile.bounce_vy
@@ -167,8 +323,9 @@ class GameState:
                 self.physics_profile.stomp_grace_frames,
             )
         if hit_any:
-            self._damage_mario()
-            reward += REWARD_DEATH
+            died_from_damage = self._damage_mario()
+            if died_from_damage:
+                reward += REWARD_DEATH
             info['took_damage'] = True
 
         # ── Remove dead goombas ───────────────────────────────────────────
@@ -177,6 +334,15 @@ class GameState:
             if g.state != GoombaState.DEAD
             and g.x + g.w > self.cam_x
             and g.y <= self.tilemap.pixel_height
+        ]
+        self.koopas = [
+            koopa for koopa in self.koopas
+            if koopa.is_alive()
+            and koopa.x + koopa.w > self.cam_x
+            and koopa.y <= self.tilemap.pixel_height
+        ]
+        self.bullet_bills = [
+            bullet for bullet in self.bullet_bills if bullet.active
         ]
 
         # ── Block events ─────────────────────────────────────────────────
@@ -197,6 +363,9 @@ class GameState:
                     info['killed_goomba'] = True
             self.goombas = [g for g in self.goombas if g.state != GoombaState.DEAD]
             info['bumped_block'] = bumped_block
+
+        if events.get('brick_broken'):
+            info['brick_broken'] = True
 
         if events['coin']:
             self.mario.coins += 1
@@ -372,7 +541,17 @@ class GameState:
         except Exception:
             mario_col = None
 
-        for (col, row) in self.tilemap_source.enemy_spawns:
+        enemy_entities = self.tilemap_source.enemy_entities
+        spawns = (
+            [(col, row) for col, row in self.tilemap_source.enemy_spawns]
+            if enemy_entities is None
+            else [
+                (spawn.col, spawn.row)
+                for spawn in enemy_entities
+                if spawn.kind == 'goomba'
+            ]
+        )
+        for col, row in spawns:
             if mario_col is not None and abs(col - mario_col) <= clearance_cols:
                 # skip enemy spawn near mario start
                 continue
@@ -383,13 +562,63 @@ class GameState:
             goombas.append(g)
         return goombas
 
-    def _damage_mario(self) -> None:
-        """Apply one hit to Mario."""
+    def _spawn_koopas(self) -> List[Koopa]:
+        koopas: List[Koopa] = []
+        try:
+            from .constants import KOOPA_W
+        except ImportError:
+            from constants import KOOPA_W
+        mario_col = int(self.mario.cx // TILE_SIZE)
+        for spawn in self.tilemap_source.enemy_entities or ():
+            if spawn.kind not in ('green_koopa', 'red_koopa', 'flying_koopa'):
+                continue
+            if abs(spawn.col - mario_col) <= 3:
+                continue
+            x = spawn.col * TILE_SIZE + (TILE_SIZE - KOOPA_W) / 2
+            y = spawn.row * TILE_SIZE
+            if spawn.kind == 'green_koopa':
+                koopa = GreenKoopa(x=float(x), y=float(y))
+            elif spawn.kind == 'red_koopa':
+                koopa = RedKoopa(x=float(x), y=float(y))
+            else:
+                koopa = FlyingKoopa(
+                    x=float(x), y=float(y), origin_y=float(y)
+                )
+            koopas.append(koopa)
+        return koopas
+
+    def _spawn_piranha_plants(self) -> List[PiranhaPlant]:
+        plants: List[PiranhaPlant] = []
+        try:
+            from .constants import PIRANHA_W
+        except ImportError:
+            from constants import PIRANHA_W
+        mario_col = int(self.mario.cx // TILE_SIZE)
+        for spawn in self.tilemap_source.enemy_entities or ():
+            if spawn.kind != 'piranha' or abs(spawn.col - mario_col) <= 3:
+                continue
+            exposed_y = spawn.row * TILE_SIZE
+            hidden_y = (spawn.row + 1) * TILE_SIZE
+            x = spawn.col * TILE_SIZE + (TILE_SIZE - PIRANHA_W) / 2
+            plants.append(PiranhaPlant(
+                x=float(x),
+                y=float(hidden_y),
+                pipe_col=spawn.col,
+                exposed_y=float(exposed_y),
+                hidden_y=float(hidden_y),
+            ))
+        return plants
+
+    def _damage_mario(self) -> bool:
+        """Apply one hit to Mario, returning whether it caused a death."""
         if self.mario.state == MarioState.BIG:
             feet = self.mario.y + self.mario.h
             self.mario.state = MarioState.SMALL
             self.mario.y = feet - self.mario.h
             self.mario.invincible_frames = self.physics_profile.invincibility_frames
+            self.mario.pending_growth = False
+            return False
         else:
             self.mario.state = MarioState.DEAD
             self.mario.vy = -8.0   # death bounce
+            return True

@@ -1028,17 +1028,21 @@ def _schedule_alpha_refills(
 
 
 def _append_level_to_env(env: Any, level_chunk: "pd.DataFrame") -> int:
-    """Append a tile chunk to the active environment map and spawn its goombas."""
+    """Append a tile chunk and instantiate its contextual enemies and cannons."""
     import numpy as np
 
     try:
-        from .tilemap import parse_tilemap
-        from .entities import Goomba
-        from .constants import TILE_SIZE, GOOMBA_W
+        from .tilemap import parse_tilemap, TileType, EnemySpawn
+        from .entities import (
+            Goomba, GreenKoopa, RedKoopa, FlyingKoopa, PiranhaPlant, CannonHead,
+        )
+        from .constants import TILE_SIZE, GOOMBA_W, KOOPA_W, PIRANHA_W
     except ImportError:
-        from tilemap import parse_tilemap
-        from entities import Goomba
-        from constants import TILE_SIZE, GOOMBA_W
+        from tilemap import parse_tilemap, TileType, EnemySpawn
+        from entities import (
+            Goomba, GreenKoopa, RedKoopa, FlyingKoopa, PiranhaPlant, CannonHead,
+        )
+        from constants import TILE_SIZE, GOOMBA_W, KOOPA_W, PIRANHA_W
 
     gs = env._gs
     chunk_tm = parse_tilemap(level_chunk)
@@ -1060,17 +1064,59 @@ def _append_level_to_env(env: Any, level_chunk: "pd.DataFrame") -> int:
     combined_spawns = list(current_tm.enemy_spawns) + [
         (col + col_offset, row) for (col, row) in chunk_tm.enemy_spawns
     ]
+    existing_entities = current_tm.enemy_entities
+    if existing_entities is None:
+        existing_entities = [
+            EnemySpawn(col, row, 'goomba')
+            for col, row in current_tm.enemy_spawns
+        ]
+    combined_enemy_entities = list(existing_entities) + [
+        EnemySpawn(spawn.col + col_offset, spawn.row, spawn.kind)
+        for spawn in chunk_tm.enemy_entities
+    ]
 
     for tm in (current_tm, source_tm):
         tm.tiles = combined_tiles.copy() if tm is source_tm else combined_tiles
         tm.enemy_spawns = list(combined_spawns)
+        tm.enemy_entities = list(combined_enemy_entities)
         tm.width = combined_tiles.shape[1]
         tm.height = combined_tiles.shape[0]
 
-    for (col, row) in chunk_tm.enemy_spawns:
-        x = (col + col_offset) * TILE_SIZE + (TILE_SIZE - GOOMBA_W) // 2
-        y = row * TILE_SIZE
-        gs.goombas.append(Goomba(x=float(x), y=float(y), vx=0.0))
+    for spawn in chunk_tm.enemy_entities:
+        col = spawn.col + col_offset
+        x = col * TILE_SIZE
+        y = spawn.row * TILE_SIZE
+        if spawn.kind == 'goomba':
+            gs.goombas.append(Goomba(
+                x=float(x + (TILE_SIZE - GOOMBA_W) // 2),
+                y=float(y),
+                vx=0.0,
+            ))
+        elif spawn.kind in ('green_koopa', 'red_koopa', 'flying_koopa'):
+            koopa_x = x + (TILE_SIZE - KOOPA_W) / 2
+            if spawn.kind == 'green_koopa':
+                gs.koopas.append(GreenKoopa(x=float(koopa_x), y=float(y)))
+            elif spawn.kind == 'red_koopa':
+                gs.koopas.append(RedKoopa(x=float(koopa_x), y=float(y)))
+            else:
+                gs.koopas.append(FlyingKoopa(
+                    x=float(koopa_x), y=float(y), origin_y=float(y)
+                ))
+        elif spawn.kind == 'piranha':
+            hidden_y = (spawn.row + 1) * TILE_SIZE
+            plant_x = x + (TILE_SIZE - PIRANHA_W) / 2
+            gs.piranha_plants.append(PiranhaPlant(
+                x=float(plant_x),
+                y=float(hidden_y),
+                pipe_col=col,
+                exposed_y=float(y),
+                hidden_y=float(hidden_y),
+            ))
+
+    for row in range(chunk_tm.height):
+        for col in range(chunk_tm.width):
+            if chunk_tm.get(col, row) == TileType.CANNON_HEAD:
+                gs.cannons.append(CannonHead(col + col_offset, row))
 
     return chunk_tm.width
 

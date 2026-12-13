@@ -257,6 +257,10 @@ def make_custom_env(
     identity = {
         "shape": list(tilemap.tiles.shape),
         "enemy_spawns": tilemap.enemy_spawns,
+        "enemy_entities": [
+            (spawn.col, spawn.row, spawn.kind)
+            for spawn in tilemap.enemy_entities or ()
+        ],
     }
     digest = hashlib.sha256(tilemap.tiles.tobytes())
     digest.update(json.dumps(identity, separators=(",", ":"), sort_keys=True).encode("utf-8"))

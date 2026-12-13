@@ -22,6 +22,7 @@ Reward (per step):
   - regression_left * |REWARD_PER_TILE_LEFT|
   + REWARD_KILL_ENEMY  on stomp
   + REWARD_COIN        on question block hit
+  + REWARD_MUSHROOM    on Super Mushroom pickup (twice for Big Mario)
   + REWARD_DEATH       on death / falling in pit  (negative constant)
   + REWARD_WIN         on reaching end of level
   + REWARD_TIME_STEP   each step (small negative, encourages speed)
@@ -303,17 +304,22 @@ class MarioEnv(gym.Env):
                                             start_col + OBS_TILES_W)):
                 grid[ri, ci] = int(tm.get(col, row))
 
-        # overlay goombas
-        GOOMBA_TILE_VAL = int8_clamp(len(TileType))
-        for g in gs.goombas:
-            if not g.is_alive():
-                continue
-            gc = int(g.cx / TILE_SIZE)
-            gr = int(g.cy / TILE_SIZE)
-            ri = gr - (mario_row - half_h)
-            ci = gc - start_col
+        # Overlay dynamic enemies using the existing enemy observation value.
+        ENEMY_TILE_VAL = int8_clamp(len(TileType))
+        enemies = [
+            enemy
+            for enemy in (
+                *gs.goombas, *gs.koopas, *gs.piranha_plants, *gs.bullet_bills
+            )
+            if enemy.is_alive()
+        ]
+        for enemy in enemies:
+            ec = int(enemy.cx / TILE_SIZE)
+            er = int(enemy.cy / TILE_SIZE)
+            ri = er - (mario_row - half_h)
+            ci = ec - start_col
             if 0 <= ri < OBS_TILES_H and 0 <= ci < OBS_TILES_W:
-                grid[ri, ci] = GOOMBA_TILE_VAL
+                grid[ri, ci] = ENEMY_TILE_VAL
 
         return grid
 
@@ -333,8 +339,8 @@ class MarioEnv(gym.Env):
           [8 .. 8+H*W-1]  flattened tile window  (int8 → float, /N_TILES)
           [.. .. ..] optional structural layers for world description:
              landing mask and collider mask around Mario
-          last 20:  up to 5 nearest goombas
-                    per goomba: [exists, dx/screen_w, dy/screen_h, goomba_vx_dir]
+          last 20:  up to 5 nearest enemies
+                    per enemy: [exists, dx/screen_w, dy/screen_h, horizontal direction]
         """
         try:
             from .constants import SCREEN_W, SCREEN_H
@@ -374,8 +380,14 @@ class MarioEnv(gym.Env):
             feats.extend(landing_mask.tolist())
             feats.extend(collider_mask.tolist())
 
-        # nearest 5 goombas
-        alive = [g for g in gs.goombas if g.is_alive()]
+        # nearest 5 dynamic enemies
+        alive = [
+            enemy
+            for enemy in (
+                *gs.goombas, *gs.koopas, *gs.piranha_plants, *gs.bullet_bills
+            )
+            if enemy.is_alive()
+        ]
         alive.sort(key=lambda g: abs(g.cx - mario.cx))
         for i in range(5):
             if i < len(alive):
@@ -384,7 +396,7 @@ class MarioEnv(gym.Env):
                     1.0,
                     (g.cx - mario.cx) / SCREEN_W,
                     (g.cy - mario.cy) / SCREEN_H,
-                    1.0 if g.vx > 0 else -1.0,
+                    1.0 if getattr(g, 'vx', 0.0) > 0 else -1.0,
                 ]
             else:
                 feats += [0.0, 0.0, 0.0, 0.0]

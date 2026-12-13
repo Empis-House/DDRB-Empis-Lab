@@ -131,16 +131,32 @@ GOOMBA_SPEED: float     = 0.5 * _K
 MARIO_W: int = int(TILE_SIZE * 0.75)   # 24 px
 MARIO_H: int = int(TILE_SIZE * 0.90)   # 28 px  (small mario)
 MARIO_H_BIG: int = int(TILE_SIZE * 1.85)  # 59 px  (big mario – two tiles tall)
+MUSHROOM_W: int = int(TILE_SIZE * 0.75)
+MUSHROOM_H: int = int(TILE_SIZE * 0.75)
 
 # ── Goomba hitbox ──────────────────────────────────────────────────────────────
 GOOMBA_W: int = int(TILE_SIZE * 0.85)   # 27 px
 GOOMBA_H: int = int(TILE_SIZE * 0.85)   # 27 px
+KOOPA_W: int = int(TILE_SIZE * 0.85)
+KOOPA_H: int = int(TILE_SIZE * 0.95)
+PIRANHA_W: int = int(TILE_SIZE * 0.75)
+PIRANHA_H: int = TILE_SIZE
+BULLET_BILL_W: int = int(TILE_SIZE * 0.7)
+BULLET_BILL_H: int = int(TILE_SIZE * 0.55)
+
+KOOPA_FLY_AMPLITUDE: float = TILE_SIZE * 0.75
+KOOPA_FLY_SPEED: float = 0.08
+PIRANHA_SPEED: float = TILE_SIZE / 24
+BULLET_BILL_SPEED: float = TILE_SIZE / 16
+BULLET_BILL_COOLDOWN: int = 90
+KOOPA_SHELL_SPEED: float = TILE_SIZE / 16
 
 # ── Rewards ───────────────────────────────────────────────────────────────────
 REWARD_PER_TILE_RIGHT: float =  1.0     # reward for each tile advanced right
 REWARD_PER_TILE_LEFT:  float = -0.5     # penalty for moving backwards
 REWARD_KILL_ENEMY:     float =  5.0
 REWARD_COIN:           float =  2.0
+REWARD_MUSHROOM:       float = 10.0
 REWARD_DEATH:          float = -15.0
 REWARD_WIN:            float =  100.0   # reach end of level
 REWARD_TIME_STEP:      float = -0.01    # tiny per-step time penalty
@@ -156,6 +172,7 @@ COL_BRICK     = (180, 100,  30)
 COL_QUESTION  = (250, 200,   0)
 COL_QUESTION_USED = (140, 100, 70)
 COL_COIN      = (252, 220,  40)
+COL_MUSHROOM  = (220,  35,  35)
 COL_PIPE_DARK = ( 10, 130,  20)
 COL_PIPE_LITE = ( 50, 200,  60)
 COL_PIPE_RED_DARK = (180, 30, 30)

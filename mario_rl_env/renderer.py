@@ -34,23 +34,29 @@ try:
     from .constants import (
         TILE_SIZE, SCREEN_W, SCREEN_H, SCREEN_TILES_W, SCREEN_TILES_H,
         COL_SKY, COL_GROUND, COL_BRICK, COL_QUESTION, COL_QUESTION_USED, COL_COIN,
+        COL_MUSHROOM,
         COL_PIPE_DARK, COL_PIPE_LITE, COL_PIPE_RED_DARK, COL_PIPE_RED_LITE,
         COL_PIPE_BLUE_DARK, COL_PIPE_BLUE_LITE, COL_MARIO, COL_MARIO_BIG,
         COL_GOOMBA, COL_GOOMBA_DEAD, COL_HUD_BG, COL_WHITE, COL_YELLOW, COL_RED,
     )
     from .tilemap import TileMap, TileType
-    from .entities import Mario, Goomba, MarioState, GoombaState
+    from .entities import (
+        Mario, Mushroom, FlyingKoopa, MarioState, GoombaState, KoopaState,
+    )
     from .game_state import GameState
 except ImportError:
     from constants import (
         TILE_SIZE, SCREEN_W, SCREEN_H, SCREEN_TILES_W, SCREEN_TILES_H,
         COL_SKY, COL_GROUND, COL_BRICK, COL_QUESTION, COL_QUESTION_USED, COL_COIN,
+        COL_MUSHROOM,
         COL_PIPE_DARK, COL_PIPE_LITE, COL_PIPE_RED_DARK, COL_PIPE_RED_LITE,
         COL_PIPE_BLUE_DARK, COL_PIPE_BLUE_LITE, COL_MARIO, COL_MARIO_BIG,
         COL_GOOMBA, COL_GOOMBA_DEAD, COL_HUD_BG, COL_WHITE, COL_YELLOW, COL_RED,
     )
     from tilemap import TileMap, TileType
-    from entities import Mario, Goomba, MarioState, GoombaState
+    from entities import (
+        Mario, Mushroom, FlyingKoopa, MarioState, GoombaState, KoopaState,
+    )
     from game_state import GameState
 
 
@@ -60,7 +66,10 @@ TILE_COLORS = {
     TileType.COIN:           COL_COIN,
     TileType.GROUND:         COL_GROUND,
     TileType.BRICK:          COL_BRICK,
+    TileType.CANNON_BODY:    (45, 48, 55),
+    TileType.CANNON_HEAD:    (65, 68, 76),
     TileType.QUESTION:       COL_QUESTION,
+    TileType.QUESTION_MUSHROOM: COL_QUESTION,
     TileType.QUESTION_USED:  COL_QUESTION_USED,
     TileType.PIPE_TOP_LEFT:  COL_PIPE_DARK,
     TileType.PIPE_TOP_RIGHT: COL_PIPE_DARK,
@@ -142,6 +151,7 @@ def _init_tile_sprite_map() -> None:
         TileType.GROUND:             "tile_ground",
         TileType.BRICK:              "tile_brick",
         TileType.QUESTION:           "tile_question",
+        TileType.QUESTION_MUSHROOM:  "tile_question",
         TileType.QUESTION_USED:      "tile_question_used",
         TileType.COIN:               "tile_coin",
         TileType.PIPE_TOP_LEFT:      "tile_pipe_tl",
@@ -252,6 +262,8 @@ class Renderer:
 
         self._draw_tiles(surf, gs.tilemap, cam_x)
         self._draw_goombas(surf, gs.goombas, cam_x)
+        self._draw_contextual_enemies(surf, gs, cam_x)
+        self._draw_mushrooms(surf, gs.mushrooms, cam_x)
         self._draw_mario(surf, gs.mario, cam_x, gs.step_count)
         self._last_gs = gs
 
@@ -355,8 +367,12 @@ class Renderer:
                 pygame.draw.rect(surf, color, rect)
                 pygame.draw.rect(surf, _darken(color, 0.7), rect, 1)
 
-                if t == TileType.QUESTION:
+                if t in (TileType.QUESTION, TileType.QUESTION_MUSHROOM):
                     _blit_char(surf, '?', rx, ry, COL_HUD_BG, TILE_SIZE)
+                elif t == TileType.CANNON_HEAD:
+                    _blit_char(surf, 'B', rx, ry, COL_WHITE, TILE_SIZE)
+                elif t == TileType.CANNON_BODY:
+                    _blit_char(surf, 'b', rx, ry, COL_WHITE, TILE_SIZE)
 
                 if t == TileType.COIN:
                     coin_r = max(4, TILE_SIZE // 4)
@@ -433,6 +449,30 @@ class Renderer:
 
     # ── Goomba drawing ────────────────────────────────────────────────────────
 
+    def _draw_mushrooms(
+        self, surf: "pygame.Surface", mushrooms: list[Mushroom], cam_x: int
+    ) -> None:
+        for mushroom in mushrooms:
+            if not mushroom.active:
+                continue
+            x = int(mushroom.x) - cam_x
+            y = int(mushroom.y)
+            cap_h = mushroom.h // 2
+            pygame.draw.ellipse(
+                surf, COL_MUSHROOM,
+                pygame.Rect(x, y, mushroom.w, cap_h + 4),
+            )
+            pygame.draw.rect(
+                surf, (245, 235, 205),
+                pygame.Rect(x + mushroom.w // 3, y + cap_h, mushroom.w // 3,
+                            mushroom.h - cap_h),
+            )
+            spot_radius = max(2, mushroom.w // 10)
+            for spot_x in (x + mushroom.w // 3, x + mushroom.w * 2 // 3):
+                pygame.draw.circle(
+                    surf, COL_WHITE, (spot_x, y + cap_h // 2), spot_radius
+                )
+
     def _draw_goombas(self, surf: "pygame.Surface",
                       goombas: list, cam_x: int) -> None:
         for g in goombas:
@@ -464,6 +504,70 @@ class Renderer:
                 ex2 = rx + g.w * 3 // 4
                 pygame.draw.line(surf, (0, 0, 0),
                                  (ex2, ry + 9), (ex2 - g.w // 4, ry + 5), 2)
+
+    def _draw_contextual_enemies(
+        self, surf: "pygame.Surface", gs: GameState, cam_x: int
+    ) -> None:
+        for plant in gs.piranha_plants:
+            if not plant.active:
+                continue
+            x, y = int(plant.x) - cam_x, int(plant.y)
+            pygame.draw.rect(
+                surf, (35, 155, 45),
+                pygame.Rect(x + plant.w // 3, y + plant.h // 3,
+                            plant.w // 3, plant.h * 2 // 3),
+            )
+            pygame.draw.ellipse(
+                surf, (210, 45, 45),
+                pygame.Rect(x, y, plant.w, plant.h // 2),
+            )
+            pygame.draw.circle(
+                surf, COL_WHITE,
+                (x + plant.w // 3, y + plant.h // 4), max(2, plant.w // 12),
+            )
+
+        for koopa in gs.koopas:
+            if not koopa.is_alive():
+                continue
+            x, y = int(koopa.x) - cam_x, int(koopa.y)
+            shell_color = (30, 155, 55) if not koopa.turns_at_edges else (210, 55, 45)
+            if koopa.state == KoopaState.SHELL:
+                pygame.draw.ellipse(
+                    surf, shell_color,
+                    pygame.Rect(x, y + koopa.h // 3, koopa.w, koopa.h * 2 // 3),
+                )
+            else:
+                pygame.draw.ellipse(
+                    surf, shell_color,
+                    pygame.Rect(x, y + koopa.h // 4, koopa.w, koopa.h * 3 // 4),
+                )
+                pygame.draw.rect(
+                    surf, (245, 205, 145),
+                    pygame.Rect(x + koopa.w // 3, y, koopa.w // 3, koopa.h // 2),
+                )
+            if isinstance(koopa, FlyingKoopa) and koopa.wings:
+                pygame.draw.ellipse(
+                    surf, COL_WHITE,
+                    pygame.Rect(x - koopa.w // 4, y, koopa.w // 2, koopa.h // 3),
+                )
+                pygame.draw.ellipse(
+                    surf, COL_WHITE,
+                    pygame.Rect(x + koopa.w * 3 // 4, y, koopa.w // 2, koopa.h // 3),
+                )
+
+        for bullet in gs.bullet_bills:
+            if not bullet.active:
+                continue
+            x, y = int(bullet.x) - cam_x, int(bullet.y)
+            pygame.draw.ellipse(
+                surf, (35, 35, 40),
+                pygame.Rect(x, y, bullet.w, bullet.h),
+            )
+            pygame.draw.circle(
+                surf, COL_WHITE,
+                (x + bullet.w * 2 // 3, y + bullet.h // 3),
+                max(2, bullet.h // 10),
+            )
 
     # ── HUD ───────────────────────────────────────────────────────────────────
 

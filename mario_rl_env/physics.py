@@ -1,10 +1,10 @@
 """
 physics.py – AABB collision detection and entity movement.
 
-Per-axis separation avoids corner-sliding artefacts:
+Per-axis separation avoids corner-snags:
   1. Apply gravity to vy.
-  2. Move entity along X; resolve X collisions.
-  3. Move entity along Y; resolve Y collisions.
+  2. Resolve the axis with the larger displacement first (vertical on ties).
+  3. Resolve the other axis, validating that the overlap increased along it.
 
 All coordinates are in pixel-space (float).
 Tile coordinates are (col, row) integers.
@@ -16,18 +16,26 @@ from typing import Tuple, Optional
 
 try:
     from .constants import (
-        TILE_SIZE,
+        TILE_SIZE, MARIO_H_BIG,
+        KOOPA_FLY_AMPLITUDE, KOOPA_FLY_SPEED, PIRANHA_SPEED,
         PhysicsProfile, get_physics_profile,
     )
     from .tilemap import TileMap, TileType
-    from .entities import Mario, Goomba, MarioState, GoombaState
+    from .entities import (
+        Mario, Goomba, Mushroom, Koopa, KoopaState, PiranhaPlant,
+        BulletBill, MarioState, GoombaState,
+    )
 except ImportError:
     from constants import (
-        TILE_SIZE,
+        TILE_SIZE, MARIO_H_BIG,
+        KOOPA_FLY_AMPLITUDE, KOOPA_FLY_SPEED, PIRANHA_SPEED,
         PhysicsProfile, get_physics_profile,
     )
     from tilemap import TileMap, TileType
-    from entities import Mario, Goomba, MarioState, GoombaState
+    from entities import (
+        Mario, Goomba, Mushroom, Koopa, KoopaState, PiranhaPlant,
+        BulletBill, MarioState, GoombaState,
+    )
 
 
 # ── Rect helpers ──────────────────────────────────────────────────────────────
@@ -49,6 +57,26 @@ def _tiles_for_rect(x: float, y: float, w: int, h: int):
     for row in range(row_lo, row_hi + 1):
         for col in range(col_lo, col_hi + 1):
             yield col, row
+
+
+def try_grow_mario(mario: Mario, tilemap: TileMap) -> bool:
+    """Grow Mario while keeping his feet fixed, but only when the space is clear."""
+    if mario.state != MarioState.SMALL:
+        mario.pending_growth = False
+        return mario.state == MarioState.BIG
+
+    new_y = mario.y + mario.h - MARIO_H_BIG
+    if any(
+        tilemap.is_solid(col, row)
+        for col, row in _tiles_for_rect(mario.x, new_y, mario.w, MARIO_H_BIG)
+    ):
+        mario.pending_growth = True
+        return False
+
+    mario.state = MarioState.BIG
+    mario.y = new_y
+    mario.pending_growth = False
+    return True
 
 
 # ── Mario movement ─────────────────────────────────────────────────────────────
@@ -82,6 +110,8 @@ def move_mario(
             'coin':       bool,   # hit a question block
             'brick_broken': bool,
             'fell_pit':   bool,   # fell below tilemap
+            'hit_normal': Optional[Tuple[int, int]],  # normal pointing out of a tile
+            'mushroom_block': Optional[Tuple[int, int]],
             'pipe_entry': Optional[str],  # 'red' | 'blue' | None
         }
     """
@@ -89,6 +119,8 @@ def move_mario(
     events = {
         'coin': False, 'brick_broken': False, 'fell_pit': False,
         'pipe_entry': None, 'bumped_block': None, 'landed': False,
+        'hit_normal': None,
+        'mushroom_block': None,
         'pre_move_bottom': mario.y + mario.h, 'pre_move_vy': mario.vy,
     }
 
@@ -97,6 +129,9 @@ def move_mario(
         mario.vy = min(mario.vy + physics.gravity, physics.max_fall_speed)
         mario.y += mario.vy
         return events
+
+    if mario.pending_growth:
+        try_grow_mario(mario, tilemap)
 
     pipe_actions = actions
     if mario.pipe_lock_frames > 0:
@@ -195,25 +230,21 @@ def move_mario(
     pre_move_bottom = mario.y + mario.h
     pre_move_vy = mario.vy
 
-    # ── X movement ────────────────────────────────────────────────────────
-    mario.x += mario.vx
-    # clamp to left world boundary
-    if mario.x < cam_x:
-        mario.x = float(cam_x)
-        mario.vx = 0.0
-
-    _resolve_x(mario, tilemap)
-    if mario.x < cam_x:
-        mario.x = float(cam_x)
-        mario.vx = 0.0
-
-    # ── Y movement ────────────────────────────────────────────────────────
     mario.on_ground = False
-    mario.y += mario.vy
-    coin, brick, bumped_block = _resolve_y(mario, tilemap)
+    if abs(mario.vy) >= abs(mario.vx):
+        coin, brick, bumped_block, y_normal, mushroom_block = _move_mario_y(mario, tilemap)
+        x_normal = _move_mario_x(mario, tilemap, cam_x)
+        hit_normal = y_normal or x_normal
+    else:
+        x_normal = _move_mario_x(mario, tilemap, cam_x)
+        coin, brick, bumped_block, y_normal, mushroom_block = _move_mario_y(mario, tilemap)
+        hit_normal = x_normal or y_normal
+
     events['coin'] = coin or _collect_overlapping_coins(mario, tilemap)
     events['brick_broken'] = brick
     events['bumped_block'] = bumped_block
+    events['hit_normal'] = hit_normal
+    events['mushroom_block'] = mushroom_block
     events['pre_move_bottom'] = pre_move_bottom
     events['pre_move_vy'] = pre_move_vy
     events['landed'] = not was_grounded and mario.on_ground
@@ -264,62 +295,156 @@ def _detect_pipe_entry(mario: Mario, tilemap: TileMap, actions: dict) -> Optiona
     return None
 
 
-def _resolve_x(mario: Mario, tilemap: TileMap) -> None:
-    """Push mario out of solid tiles along X axis."""
-    for col, row in _tiles_for_rect(mario.x, mario.y, mario.w, mario.h):
-        if tilemap.is_solid(col, row):
-            tile_x1 = col * TILE_SIZE
-            tile_x2 = tile_x1 + TILE_SIZE
-            # overlap? push out
-            if mario.x + mario.w > tile_x1 and mario.x < tile_x2:
-                if mario.vx > 0:
-                    mario.x = tile_x1 - mario.w
-                elif mario.vx < 0:
-                    mario.x = tile_x2
-                mario.vx = 0.0
+def _move_mario_x(
+    mario: Mario, tilemap: TileMap, cam_x: float
+) -> Optional[Tuple[int, int]]:
+    previous_x = mario.x
+    mario.x += mario.vx
+    if mario.x < cam_x:
+        mario.x = float(cam_x)
+        mario.vx = 0.0
+
+    normal = _resolve_x(mario, tilemap, previous_x)
+    if mario.x < cam_x:
+        mario.x = float(cam_x)
+        mario.vx = 0.0
+    return normal
+
+
+def _move_mario_y(
+    mario: Mario, tilemap: TileMap
+) -> Tuple[
+    bool,
+    bool,
+    Optional[Tuple[int, int]],
+    Optional[Tuple[int, int]],
+    Optional[Tuple[int, int]],
+]:
+    previous_y = mario.y
+    mario.y += mario.vy
+    return _resolve_y(mario, tilemap, previous_y)
+
+
+def _resolve_x(
+    mario: Mario, tilemap: TileMap, previous_x: float
+) -> Optional[Tuple[int, int]]:
+    """Resolve horizontal overlap and return the outward collision normal."""
+    if mario.vx == 0:
+        return None
+
+    candidates = sorted(
+        _tiles_for_rect(mario.x, mario.y, mario.w, mario.h),
+        key=lambda tile: (tile[0], tile[1]),
+        reverse=mario.vx < 0,
+    )
+    for col, row in candidates:
+        if not tilemap.is_solid(col, row):
+            continue
+        tile_x1 = col * TILE_SIZE
+        tile_x2 = tile_x1 + TILE_SIZE
+        tile_y1 = row * TILE_SIZE
+        tile_y2 = tile_y1 + TILE_SIZE
+        previous_overlap = max(
+            0.0,
+            min(previous_x + mario.w, tile_x2) - max(previous_x, tile_x1),
+        )
+        current_overlap = max(
+            0.0,
+            min(mario.x + mario.w, tile_x2) - max(mario.x, tile_x1),
+        )
+        if current_overlap <= previous_overlap:
+            continue
+        if not _overlaps(
+            mario.x, mario.y, mario.x + mario.w, mario.y + mario.h,
+            tile_x1, tile_y1, tile_x2, tile_y2,
+        ):
+            continue
+
+        if mario.vx > 0:
+            mario.x = tile_x1 - mario.w
+            mario.vx = 0.0
+            return (-1, 0)
+        mario.x = tile_x2
+        mario.vx = 0.0
+        return (1, 0)
+    return None
 
 
 def _resolve_y(
-    mario: Mario, tilemap: TileMap
-) -> Tuple[bool, bool, Optional[Tuple[int, int]]]:
-    """Push mario out of solid tiles along Y axis.
-    Returns (coin_awarded, brick_broken, bumped_block)."""
+    mario: Mario, tilemap: TileMap, previous_y: float
+) -> Tuple[
+    bool,
+    bool,
+    Optional[Tuple[int, int]],
+    Optional[Tuple[int, int]],
+    Optional[Tuple[int, int]],
+]:
+    """Resolve vertical collision and return tile interaction events."""
     coin = False
     brick = False
     bumped_block = None
-    if mario.vy > 0:
-        for col, row in _tiles_for_rect(mario.x, mario.y, mario.w, mario.h):
-            if tilemap.is_solid(col, row):
-                tile_y1 = row * TILE_SIZE
-                if mario.y + mario.h > tile_y1 and mario.y < tile_y1 + TILE_SIZE:
-                    mario.y = tile_y1 - mario.h
-                    mario.vy = 0.0
-                    mario.on_ground = True
-                    break
-    elif mario.vy < 0:
-        center_col = int((mario.x + mario.w / 2) // TILE_SIZE)
-        row_lo = int(math.floor(mario.y / TILE_SIZE))
-        row_hi = int(math.floor((mario.y + mario.h - 1e-6) / TILE_SIZE))
-        for row in range(row_lo, row_hi + 1):
-            if not tilemap.is_solid(center_col, row):
-                continue
-            tile_y1 = row * TILE_SIZE
-            tile_y2 = tile_y1 + TILE_SIZE
-            if mario.y + mario.h <= tile_y1 or mario.y >= tile_y2:
-                continue
+    mushroom_block = None
+    hit_normal = None
+    if mario.vy == 0:
+        return coin, brick, bumped_block, hit_normal, mushroom_block
+
+    candidates = list(_tiles_for_rect(mario.x, mario.y, mario.w, mario.h))
+    center_x = mario.x + mario.w / 2
+    center_col = int(center_x // TILE_SIZE)
+    candidates.sort(
+        key=lambda tile: (
+            tile[1] if mario.vy > 0 else -tile[1],
+            tile[0] != center_col,
+            abs((tile[0] + 0.5) * TILE_SIZE - center_x),
+        )
+    )
+    for col, row in candidates:
+        if not tilemap.is_solid(col, row):
+            continue
+        tile_x1 = col * TILE_SIZE
+        tile_y1 = row * TILE_SIZE
+        tile_x2 = tile_x1 + TILE_SIZE
+        tile_y2 = tile_y1 + TILE_SIZE
+        previous_overlap = max(
+            0.0,
+            min(previous_y + mario.h, tile_y2) - max(previous_y, tile_y1),
+        )
+        current_overlap = max(
+            0.0,
+            min(mario.y + mario.h, tile_y2) - max(mario.y, tile_y1),
+        )
+        if current_overlap <= previous_overlap:
+            continue
+        if not _overlaps(
+            mario.x, mario.y, mario.x + mario.w, mario.y + mario.h,
+            tile_x1, tile_y1, tile_x2, tile_y2,
+        ):
+            continue
+
+        if mario.vy > 0:
+            mario.y = tile_y1 - mario.h
+            mario.vy = 0.0
+            mario.on_ground = True
+            hit_normal = (0, -1)
+        else:
             mario.y = tile_y2
             mario.vy = 0.0
-            tile = tilemap.get(center_col, row)
+            hit_normal = (0, 1)
+            tile = tilemap.get(col, row)
             if tile == TileType.QUESTION:
-                coin = tilemap.hit_block(center_col, row)
+                coin = tilemap.hit_block(col, row)
                 if coin:
-                    bumped_block = (center_col, row)
+                    bumped_block = (col, row)
+            elif tile == TileType.QUESTION_MUSHROOM:
+                if tilemap.activate_mushroom_block(col, row):
+                    bumped_block = (col, row)
+                    mushroom_block = (col, row)
             elif tile == TileType.BRICK:
-                bumped_block = (center_col, row)
+                bumped_block = (col, row)
                 if mario.state == MarioState.BIG:
-                    brick = tilemap.break_brick(center_col, row)
-            break
-    return coin, brick, bumped_block
+                    brick = tilemap.break_brick(col, row)
+        break
+    return coin, brick, bumped_block, hit_normal, mushroom_block
 
 
 # ── Goomba movement ───────────────────────────────────────────────────────────
@@ -363,6 +488,56 @@ def move_goomba(
         goomba.state = GoombaState.DEAD
 
 
+def move_mushroom(
+    mushroom: Mushroom,
+    tilemap: TileMap,
+    profile: PhysicsProfile | str | None = None,
+) -> None:
+    """Move a Super Mushroom, turning at walls and falling into pits."""
+    if not mushroom.active:
+        return
+    physics = get_physics_profile(profile)
+    mushroom.vy = min(mushroom.vy + physics.gravity, physics.max_fall_speed)
+
+    mushroom.x += mushroom.vx
+    for col, row in _tiles_for_rect(
+        mushroom.x, mushroom.y, mushroom.w, mushroom.h
+    ):
+        if row >= tilemap.height or not tilemap.is_solid(col, row):
+            continue
+        tile_left = col * TILE_SIZE
+        tile_right = tile_left + TILE_SIZE
+        if mushroom.vx > 0:
+            mushroom.x = tile_left - mushroom.w
+        elif mushroom.vx < 0:
+            mushroom.x = tile_right
+        mushroom.vx = -mushroom.vx
+        break
+
+    mushroom.y += mushroom.vy
+    for col, row in _tiles_for_rect(
+        mushroom.x, mushroom.y, mushroom.w, mushroom.h
+    ):
+        if row >= tilemap.height or not tilemap.is_solid(col, row):
+            continue
+        tile_top = row * TILE_SIZE
+        tile_bottom = tile_top + TILE_SIZE
+        if not _overlaps(
+            mushroom.x, mushroom.y, mushroom.x + mushroom.w, mushroom.y + mushroom.h,
+            col * TILE_SIZE, tile_top, (col + 1) * TILE_SIZE, tile_bottom,
+        ):
+            continue
+        if mushroom.vy >= 0:
+            mushroom.y = tile_top - mushroom.h
+        else:
+            mushroom.y = tile_bottom
+        mushroom.vy = 0.0
+        break
+
+    if mushroom.y + mushroom.h > tilemap.pixel_height:
+        mushroom.active = False
+
+
 def _resolve_goomba_x(goomba: Goomba, tilemap: TileMap, goomba_speed: float) -> None:
     for col, row in _tiles_for_rect(goomba.x, goomba.y, goomba.w, goomba.h):
         if tilemap.is_solid(col, row):
@@ -392,6 +567,120 @@ def _resolve_goomba_y(goomba: Goomba, tilemap: TileMap) -> None:
                     goomba.vy = 0.0
 
 
+def move_koopa(
+    koopa: Koopa,
+    tilemap: TileMap,
+    profile: PhysicsProfile | str | None = None,
+) -> None:
+    """Move a walking, shelled, or winged Koopa for one frame."""
+    if koopa.state == KoopaState.DEAD:
+        return
+
+    physics = get_physics_profile(profile)
+    if getattr(koopa, "wings", False):
+        if koopa.origin_y is None:
+            koopa.origin_y = koopa.y
+        if koopa.vx:
+            koopa.x += koopa.vx
+            _resolve_koopa_x(koopa, tilemap, physics.goomba_speed)
+        koopa.flight_phase += KOOPA_FLY_SPEED
+        koopa.y = koopa.origin_y + math.sin(koopa.flight_phase) * KOOPA_FLY_AMPLITUDE
+        return
+
+    if (
+        koopa.state == KoopaState.WALKING
+        and koopa.turns_at_edges
+        and koopa.on_ground
+        and koopa.vx
+    ):
+        direction = 1 if koopa.vx > 0 else -1
+        ahead_col = int(
+            (koopa.x + koopa.w / 2 + direction * TILE_SIZE) // TILE_SIZE
+        )
+        foot_row = int(koopa.y // TILE_SIZE) + 1
+        if not tilemap.is_solid(ahead_col, foot_row):
+            koopa.vx = -koopa.vx
+
+    koopa.vy = min(koopa.vy + physics.gravity, physics.max_fall_speed)
+    if koopa.vx:
+        koopa.x += koopa.vx
+        _resolve_koopa_x(koopa, tilemap, physics.goomba_speed)
+
+    koopa.on_ground = False
+    koopa.y += koopa.vy
+    if koopa.y + koopa.h > tilemap.pixel_height:
+        koopa.state = KoopaState.DEAD
+        return
+    _resolve_koopa_y(koopa, tilemap)
+
+
+def _resolve_koopa_x(koopa: Koopa, tilemap: TileMap, walking_speed: float) -> None:
+    for col, row in _tiles_for_rect(koopa.x, koopa.y, koopa.w, koopa.h):
+        if not tilemap.is_solid(col, row):
+            continue
+        tile_left = col * TILE_SIZE
+        tile_right = tile_left + TILE_SIZE
+        if koopa.x + koopa.w <= tile_left or koopa.x >= tile_right:
+            continue
+        if koopa.vx > 0:
+            koopa.x = tile_left - koopa.w
+        elif koopa.vx < 0:
+            koopa.x = tile_right
+        if koopa.state == KoopaState.SHELL:
+            koopa.vx = 0.0
+        else:
+            koopa.vx = -walking_speed if koopa.vx > 0 else walking_speed
+        break
+
+
+def _resolve_koopa_y(koopa: Koopa, tilemap: TileMap) -> None:
+    for col, row in _tiles_for_rect(koopa.x, koopa.y, koopa.w, koopa.h):
+        if not tilemap.is_solid(col, row):
+            continue
+        tile_top = row * TILE_SIZE
+        tile_bottom = tile_top + TILE_SIZE
+        if koopa.y + koopa.h <= tile_top or koopa.y >= tile_bottom:
+            continue
+        if koopa.vy >= 0:
+            koopa.y = tile_top - koopa.h
+            koopa.vy = 0.0
+            koopa.on_ground = True
+        else:
+            koopa.y = tile_bottom
+            koopa.vy = 0.0
+        break
+
+
+def move_piranha_plant(plant: PiranhaPlant, mario: Mario) -> None:
+    """Cycle a pipe plant vertically, pausing while Mario is near its pipe."""
+    if not plant.active:
+        return
+    pipe_left = plant.pipe_col * TILE_SIZE
+    mario_near_pipe = (
+        mario.x + mario.w * 2 > pipe_left
+        and mario.x - mario.w < pipe_left + TILE_SIZE
+    )
+    if mario_near_pipe:
+        return
+
+    plant.y += plant.direction * PIRANHA_SPEED
+    if plant.direction < 0 and plant.y <= plant.exposed_y:
+        plant.y = plant.exposed_y
+        plant.direction = 1
+    elif plant.direction > 0 and plant.y >= plant.hidden_y:
+        plant.y = plant.hidden_y
+        plant.direction = -1
+
+
+def move_bullet_bill(bullet: BulletBill, tilemap: TileMap) -> None:
+    """Move a Bullet Bill horizontally without checking terrain collisions."""
+    if not bullet.active:
+        return
+    bullet.x += bullet.vx
+    if bullet.x + bullet.w < 0 or bullet.x > tilemap.pixel_width:
+        bullet.active = False
+
+
 # ── Collision helpers ─────────────────────────────────────────────────────────
 
 def check_mario_goomba(
@@ -400,17 +689,27 @@ def check_mario_goomba(
     pre_move_bottom: Optional[float] = None,
     pre_move_vy: Optional[float] = None,
 ) -> Optional[str]:
+    return check_mario_enemy(mario, goomba, pre_move_bottom, pre_move_vy)
+
+
+def check_mario_enemy(
+    mario: Mario,
+    enemy: Goomba | Koopa | PiranhaPlant | BulletBill,
+    pre_move_bottom: Optional[float] = None,
+    pre_move_vy: Optional[float] = None,
+    can_stomp: bool = True,
+) -> Optional[str]:
     """
     Returns:
-        'stomp'  – Mario jumped on top of Goomba
-        'hit'    – Side/bottom collision (Mario takes damage)
+        'stomp'  – Mario landed on a stompable enemy
+        'hit'    – Side/bottom collision
         None     – No collision
     """
-    if not goomba.is_alive():
+    if not enemy.is_alive():
         return None
 
     ml, mt, mr, mb = mario.rect()
-    gl, gt, gr, gb = goomba.rect()
+    gl, gt, gr, gb = enemy.x, enemy.y, enemy.x + enemy.w, enemy.y + enemy.h
 
     if not _overlaps(ml, mt, mr, mb, gl, gt, gr, gb):
         return None
@@ -419,7 +718,7 @@ def check_mario_goomba(
         pre_move_bottom = mb - mario.vy
     if pre_move_vy is None:
         pre_move_vy = mario.vy
-    if pre_move_vy > 0 and pre_move_bottom <= gt + goomba.h * 0.4:
+    if can_stomp and pre_move_vy > 0 and pre_move_bottom <= gt + enemy.h * 0.4:
         return 'stomp'
 
     if mario.invincible_frames > 0 or mario.stomp_grace_frames > 0:
