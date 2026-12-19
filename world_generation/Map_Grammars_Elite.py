@@ -847,12 +847,13 @@ if __name__ == "__main__":
     manager = Map_Elite(
         function=domain_divergence,
         # CoD is bounded by ln(2), so targeting 1 selects the largest divergence.
-        alphas=[0.2],
+        alphas=[0.1],
         Variety_Domains=[],
         Grid_points=[],
         grid_mode="fixed"
     )
-    manager.Generate_Mapping(example_code=["1-2","4-2"], Level_Len=200,epochs=1000)
+    example_code = ["1-2","4-2"]
+    manager.Generate_Mapping(example_code=example_code, Level_Len=200,epochs=10000)
     best_level = manager.Report("Strings")[0]
-    manager.Display_Level(best_level, "most_different_underground",)
+    manager.Display_Level(best_level, f"gen_{example_code}",)
 

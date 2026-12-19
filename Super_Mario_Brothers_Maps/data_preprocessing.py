@@ -44,8 +44,7 @@ _DEFAULT_OUTPUT: Path = _MODULE_DIR / "Universal_Structures.txt"
 DEFAULT_EXAMPLE_CODES: List[str] = [
     "1-1", "1-2", "1-3", "2-1", "3-1", "3-3",
     "4-1", "4-2", "5-1", "5-3", "6-1", "6-2",
-    "6-3", "7-1", "8-1", "1-4", "2-4", "3-4",
-    "4-3", "5-2"
+    "6-3", "7-1", "8-1", "4-3", "5-2"
 ]
 
 ############ Limitation: ASCII is a 7-bit character set containing 128 characters.
