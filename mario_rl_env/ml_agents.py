@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import gymnasium as gym
 import numpy as np
 
-from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig, HistoryManager
+from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig
 
 StateKey = Tuple[int, ...]
 
@@ -396,7 +396,7 @@ class TorchDQNAgent(RLAgent):
         exploration_min: float = 0.1,
         batch_size: int = 32,
         memory_size: int = 10000,
-        burnin: int = 10000,
+        burnin: int = 1000,
         learn_every: int = 3,
         sync_every: int = 10000,
         save_every: int = 100000,
@@ -730,7 +730,6 @@ def run_training_loop(
     registry: Optional[ArtifactRegistry] = None,
     execution_config: Optional[ExecutionConfig] = None,
     checkpoint_manager: Optional[CheckpointManager] = None,
-    history_manager: Optional[HistoryManager] = None,
     experiment_store: Optional[Any] = None,
     evaluation_stage: str = "exploratory",
     split_role: Optional[str] = None,
@@ -744,14 +743,6 @@ def run_training_loop(
         registry = ArtifactRegistry(DEFAULT_REGISTRY_PATH)
     if batch_size <= 0:
         batch_size = 1
-
-    # A manager takes priority over a raw path: it partitions history storage
-    # by agent_name + case_id (same lineage scheme as CheckpointManager) so
-    # history can be joined to checkpoints via run_id/agent_name/case_id alone.
-    if history_manager is not None:
-        history_path = str(history_manager.history_path(
-            resolved_config.agent_name or "unknown", resolved_config.case_id
-        ))
 
     if history_path:
         print(f"[Training] Will save history to {history_path}")
@@ -962,26 +953,6 @@ def run_training_loop(
 
         if history_path:
             history.save(history_path)
-            if history_manager is not None:
-                history_manager.record(
-                    agent_name=resolved_config.agent_name or "unknown",
-                    case_id=resolved_config.case_id,
-                    run_id=resolved_config.run_id,
-                    mode=resolved_config.mode,
-                    config_hash=resolved_config.config_hash(),
-                    metrics={"episode": episode, "total_reward": total_reward, "steps": steps},
-                )
-            else:
-                registry.register(
-                    artifact_kind="history",
-                    artifact_path=history_path,
-                    case_id=resolved_config.case_id,
-                    run_id=resolved_config.run_id,
-                    agent_name=resolved_config.agent_name or "unknown",
-                    mode=resolved_config.mode,
-                    metrics={"episode": episode, "total_reward": total_reward, "steps": steps},
-                    config_hash=resolved_config.config_hash(),
-                )
 
         if verbose:
             print(
@@ -1042,28 +1013,6 @@ def run_training_loop(
                 light=bool(last_completed % 1000),
             )
             experiment_store.upsert_snapshot(active_snapshot)
-
-    if history_path and history.records:
-        if history_manager is not None:
-            history_manager.record(
-                agent_name=resolved_config.agent_name or "unknown",
-                case_id=resolved_config.case_id,
-                run_id=resolved_config.run_id,
-                mode=resolved_config.mode,
-                config_hash=resolved_config.config_hash(),
-                metrics={"episodes": len(history.records)},
-            )
-        else:
-            registry.register(
-                artifact_kind="history",
-                artifact_path=history_path,
-                case_id=resolved_config.case_id,
-                run_id=resolved_config.run_id,
-                agent_name=resolved_config.agent_name or "unknown",
-                mode=resolved_config.mode,
-                metrics={"episodes": len(history.records)},
-                config_hash=resolved_config.config_hash(),
-            )
 
     agent.detach_env()
     return results

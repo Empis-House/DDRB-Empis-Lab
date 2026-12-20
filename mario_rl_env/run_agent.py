@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 import gymnasium as gym
-from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig, HistoryManager
+from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig
 from mario_rl_env.ml_agents import AGENT_MANAGER, RLAgent, run_training_loop
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -441,18 +441,12 @@ def run(
 
     if training_agent:
         checkpoint_manager = None
-        history_manager = None
         case_id = getattr(execution_config, "case_id", None) if execution_config is not None else None
         if not checkpoint_path:
             # No explicit path: resume/save via the agent_name-keyed lineage
             # (case-tagged if execution_config carries a case_id, else `latest`).
             checkpoint_manager = CheckpointManager(registry or ArtifactRegistry(DEFAULT_REGISTRY_PATH))
             checkpoint_path = checkpoint_manager.resolve_resume_path(agent_name, case_id) or ""
-        if not history_path:
-            # Same lineage scheme as checkpoints, so history joins to a run's
-            # checkpoint lineage via run_id/agent_name/case_id alone.
-            history_manager = HistoryManager(registry or ArtifactRegistry(DEFAULT_REGISTRY_PATH))
-            history_path = str(history_manager.history_path(agent_name, case_id))
         resumed = bool(checkpoint_path and os.path.exists(checkpoint_path))
         trace_tag = f"{agent_name}|persist:{'resume' if resumed else 'fresh'}"
         if checkpoint_path and os.path.exists(checkpoint_path):
@@ -501,7 +495,6 @@ def run(
                 registry=registry,
                 execution_config=execution_config,
                 checkpoint_manager=checkpoint_manager,
-                history_manager=history_manager,
                 experiment_store=experiment_store,
                 evaluation_stage=resolved_evaluation_stage,
             )

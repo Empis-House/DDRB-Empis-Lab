@@ -582,7 +582,7 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--exploration-min", type=float, default=0.1)
     train.add_argument("--replay-batch-size", type=int, default=32)
     train.add_argument("--memory-size", type=int, default=10000)
-    train.add_argument("--burnin", type=int, default=10000)
+    train.add_argument("--burnin", type=int, default=1000)
     train.add_argument("--learn-every", type=int, default=3)
     train.add_argument("--sync-every", type=int, default=10000)
     train.add_argument("--seed", type=int, default=0)
