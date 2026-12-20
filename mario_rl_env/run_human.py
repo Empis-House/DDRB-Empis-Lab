@@ -2062,7 +2062,7 @@ def run_survival_time_trial(
             api_base_url = "http://127.0.0.1:8000"
         if not pool_request_payload:
             pool_request_payload = {
-                "example_code": ['1-1','1-2','1-3','2-1','3-1','3-3','4-1','4-2','5-1','5-3','6-1','6-2','6-3','7-1','8-1'],
+                "example_code": ['1-1','1-2','1-3','2-1','3-1','3-3','4-2','4-3','6-3','8-1'],
                 "Level_Len": 40,
                 "module": 40,
                 "batch_size": 1,
@@ -2118,6 +2118,7 @@ def run_survival_time_trial(
     else:
         if map_path is None:
             raise ValueError("map_path is required when not in infinite mode")
+        initial_time_seconds = 300
         current_map = map_path
 
     if env is None:

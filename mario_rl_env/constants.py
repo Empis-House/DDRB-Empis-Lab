@@ -62,7 +62,7 @@ NES_PHYSICS_PROFILE = PhysicsProfile(
     max_fall_speed=4.0 * _K,
     jump_buffer_frames=0,
     coyote_frames=0,
-    invincibility_frames=120,
+    invincibility_frames=60,
     stomp_grace_frames=0,
     jump_tiers=(
         # Offset the first-frame gravity step so the held low-speed apex is 4 tiles.

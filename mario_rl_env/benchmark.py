@@ -379,22 +379,70 @@ def _write_json(path: str, payload: dict) -> None:
         json.dump(payload, file, indent=2, allow_nan=False)
 
 
+def _stage_for_training_episode(
+    stages: Tuple[str, ...],
+    episode_index: int,
+    episodes_per_level_batch: int,
+) -> str:
+    return stages[(episode_index // episodes_per_level_batch) % len(stages)]
+
+
 def _train_classic(args: argparse.Namespace) -> None:
     if args.agent != "torch_dqn":
         raise ValueError("Classic benchmark training currently supports --agent torch_dqn only")
-    if not args.stages or args.episodes <= 0 or args.batch_size <= 0:
-        raise ValueError("Stages, episodes, and batch size must be positive")
+    if not args.stages or args.episodes <= 0 or args.episodes_per_level_batch <= 0:
+        raise ValueError("Stages, episodes, and episodes per level batch must be positive")
+    if (
+        args.learning_rate <= 0
+        or not 0 <= args.gamma <= 1
+        or not 0 <= args.exploration_rate <= 1
+        or not 0 < args.exploration_decay <= 1
+        or not 0 <= args.exploration_min <= 1
+        or args.replay_batch_size <= 0
+        or args.memory_size < args.replay_batch_size
+        or args.burnin < 0
+        or args.learn_every <= 0
+        or args.sync_every <= 0
+    ):
+        raise ValueError("Invalid Torch DQN hyperparameters")
 
-    from .ml_agents import AGENT_MANAGER, run_training_loop
+    from .ml_agents import AGENT_MANAGER, TORCH_AVAILABLE, run_training_loop
 
-    stage_cycle = count()
+    if not TORCH_AVAILABLE:
+        raise RuntimeError(
+            "Training torch_dqn requires torch, torchvision, tensordict, and torchrl"
+        )
+
+    dqn_hyperparameters = {
+        "learning_rate": args.learning_rate,
+        "gamma": args.gamma,
+        "exploration_rate": args.exploration_rate,
+        "exploration_decay": args.exploration_decay,
+        "exploration_min": args.exploration_min,
+        "replay_batch_size": args.replay_batch_size,
+        "memory_size": args.memory_size,
+        "burnin": args.burnin,
+        "learn_every": args.learn_every,
+        "sync_every": args.sync_every,
+    }
+    dqn_agent_kwargs = {
+        key: value
+        for key, value in dqn_hyperparameters.items()
+        if key != "replay_batch_size"
+    }
+    dqn_agent_kwargs["batch_size"] = dqn_hyperparameters["replay_batch_size"]
+    episode_cycle = count()
 
     def environment_factory():
-        stage_index = next(stage_cycle)
+        episode_index = next(episode_cycle)
         return make_classic_env(
-            args.stages[stage_index % len(args.stages)],
+            _stage_for_training_episode(
+                tuple(args.stages),
+                episode_index,
+                args.episodes_per_level_batch,
+            ),
             render_mode="human" if args.render else None,
-            seed=args.seed + stage_index,
+            seed=args.seed + episode_index,
         )
 
     run_id = f"classic-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
@@ -407,12 +455,25 @@ def _train_classic(args: argparse.Namespace) -> None:
             "extra": {
                 "training_environment": "local_mario_engine",
                 "stages": list(args.stages),
+                "episodes_per_level_batch": args.episodes_per_level_batch,
+                "dqn_hyperparameters": dqn_hyperparameters,
                 "benchmark_protocol": PROTOCOL_METADATA,
             },
         },
     )
     execution_config.apply_seed()
-    agent = AGENT_MANAGER.create(args.agent, action_size=len(ACTION_MEANINGS))
+    agent = AGENT_MANAGER.create(
+        args.agent,
+        action_size=len(ACTION_MEANINGS),
+        **dqn_agent_kwargs,
+    )
+    agent_metadata = agent.get_snapshot_metadata()
+    print(
+        f"PyTorch device: {agent_metadata['execution_device']} "
+        f"(CUDA available: {agent_metadata['cuda_available']})"
+    )
+    if agent_metadata["cuda_device_name"]:
+        print(f"GPU: {agent_metadata['cuda_device_name']}")
     registry = ArtifactRegistry(DEFAULT_REGISTRY_PATH)
     registry.record_run_start(
         agent_name=args.agent,
@@ -423,7 +484,11 @@ def _train_classic(args: argparse.Namespace) -> None:
             "training_environment": "local_mario_engine",
             "stages": list(args.stages),
             "episodes": args.episodes,
-            "batch_size": args.batch_size,
+            "episodes_per_level_batch": args.episodes_per_level_batch,
+            "dqn_hyperparameters": dqn_hyperparameters,
+            "execution_device": agent_metadata["execution_device"],
+            "cuda_available": agent_metadata["cuda_available"],
+            "cuda_device_name": agent_metadata["cuda_device_name"],
             "seed_used": execution_config.seed_used,
             "benchmark_protocol": PROTOCOL_METADATA,
         },
@@ -435,7 +500,7 @@ def _train_classic(args: argparse.Namespace) -> None:
             environment_factory,
             agent,
             n_episodes=args.episodes,
-            batch_size=args.batch_size,
+            batch_size=args.episodes_per_level_batch,
             render=args.render,
             verbose=True,
             history_path=args.history,
@@ -453,7 +518,9 @@ def _train_classic(args: argparse.Namespace) -> None:
         "training_environment": "local_mario_engine",
         "stages": list(args.stages),
         "episodes": args.episodes,
-        "batch_size": args.batch_size,
+        "episodes_per_level_batch": args.episodes_per_level_batch,
+        "dqn_hyperparameters": dqn_hyperparameters,
+        "agent_snapshot": agent.get_snapshot_metadata(),
         "seed": execution_config.seed_used,
         "benchmark_protocol": PROTOCOL_METADATA,
         "runtime": _runtime_metadata(),
@@ -500,7 +567,24 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--agent", default="torch_dqn", choices=["torch_dqn"])
     train.add_argument("--stages", nargs="+", default=list(DEFAULT_STAGES))
     train.add_argument("--episodes", type=int, default=500)
-    train.add_argument("--batch-size", type=int, default=10)
+    train.add_argument(
+        "--episodes-per-level-batch",
+        "--batch-size",
+        dest="episodes_per_level_batch",
+        type=int,
+        default=10,
+        help="Number of consecutive episodes trained on each level",
+    )
+    train.add_argument("--learning-rate", type=float, default=0.00025)
+    train.add_argument("--gamma", type=float, default=0.9)
+    train.add_argument("--exploration-rate", type=float, default=1.0)
+    train.add_argument("--exploration-decay", type=float, default=0.99999975)
+    train.add_argument("--exploration-min", type=float, default=0.1)
+    train.add_argument("--replay-batch-size", type=int, default=32)
+    train.add_argument("--memory-size", type=int, default=10000)
+    train.add_argument("--burnin", type=int, default=10000)
+    train.add_argument("--learn-every", type=int, default=3)
+    train.add_argument("--sync-every", type=int, default=10000)
     train.add_argument("--seed", type=int, default=0)
     train.add_argument("--checkpoint", required=True)
     train.add_argument("--history", default="")

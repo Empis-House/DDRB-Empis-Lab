@@ -57,9 +57,16 @@ class RLAgent(abc.ABC):
     def get_snapshot_metadata(self) -> Dict[str, Any]:
         """Return lightweight, serializable identity and training-state metadata."""
         hyperparameter_names = (
-            "alpha", "gamma", "epsilon", "epsilon_decay", "min_epsilon",
+            "alpha", "gamma", "epsilon", "epsilon_decay", "min_epsilon", "learning_rate",
             "exploration_rate", "exploration_decay", "exploration_min",
-            "batch_size", "memory_size", "burnin", "learn_every", "sync_every",
+            "batch_size", "memory_size", "burnin", "learn_every", "sync_every", "save_every",
+        )
+        device = getattr(self, "device", None)
+        is_torch_dqn = type(self).__name__ == "TorchDQNAgent"
+        cuda_available = (
+            torch.cuda.is_available()
+            if TORCH_AVAILABLE and is_torch_dqn
+            else False
         )
         return {
             "is_trainable": isinstance(self, (TabularQAgent,)) or type(self).__name__ == "TorchDQNAgent",
@@ -79,9 +86,17 @@ class RLAgent(abc.ABC):
                 "obs_mode": "rgb" if type(self).__name__ == "TorchDQNAgent" else "features",
                 "shape": list(getattr(self, "state_dim", ())) or None,
             },
+            "action_size": self.action_size,
             "network_architecture": (
                 {"name": "MarioNet", "state_dim": list(self.state_dim)}
                 if type(self).__name__ == "TorchDQNAgent" else None
+            ),
+            "execution_device": str(device) if device is not None else None,
+            "cuda_available": cuda_available,
+            "cuda_device_name": (
+                torch.cuda.get_device_name(device)
+                if cuda_available and device is not None and device.type == "cuda"
+                else None
             ),
         }
 
@@ -395,6 +410,7 @@ class TorchDQNAgent(RLAgent):
             )
 
         self.state_dim = state_dim
+        self.learning_rate = float(learning_rate)
         self.gamma = float(gamma)
         self.exploration_rate = float(exploration_rate)
         self.exploration_decay = float(exploration_decay)
@@ -413,7 +429,7 @@ class TorchDQNAgent(RLAgent):
         self.net = self.net.to(device=self.device)
 
         # Optimizer and loss
-        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=learning_rate)
+        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=self.learning_rate)
         self.loss_fn = torch.nn.SmoothL1Loss()
 
         # Replay buffer
