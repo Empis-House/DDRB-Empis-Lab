@@ -103,6 +103,7 @@ def move_mario(
             'right': bool,
             'jump':  bool,
             'run':   bool,
+            'down':  bool,
         }
 
     Returns an *events* dict:
@@ -138,6 +139,33 @@ def move_mario(
         mario.pipe_lock_frames -= 1
         actions = {}
 
+    crouch_requested = (
+        mario.state == MarioState.BIG
+        and mario.on_ground
+        and bool(actions.get('down'))
+    )
+    if mario.state != MarioState.BIG:
+        mario.crouching = False
+    elif crouch_requested and not mario.crouching:
+        feet = mario.y + mario.h
+        mario.crouching = True
+        mario.y = feet - mario.h
+    elif mario.crouching and not crouch_requested:
+        feet = mario.y + mario.h
+        standing_y = feet - MARIO_H_BIG
+        can_stand = not any(
+            tilemap.is_solid(col, row)
+            for col, row in _tiles_for_rect(
+                mario.x, standing_y, mario.w, MARIO_H_BIG
+            )
+        )
+        if can_stand:
+            mario.crouching = False
+            mario.y = standing_y
+
+    if mario.crouching:
+        actions = {**actions, 'left': False, 'right': False, 'jump': False, 'run': False}
+
     jump_pressed = bool(actions.get('jump'))
     run_pressed = bool(actions.get('run'))
     jump_started = False
@@ -160,6 +188,10 @@ def move_mario(
         jump_started = jump_pressed and not mario.previous_jump and mario.on_ground
         mario.jump_buffer = 0
         mario.coyote_time = 0
+
+    if mario.crouching:
+        jump_started = False
+        mario.jump_buffer = 0
 
     mario.previous_jump = bool(pipe_actions.get('jump'))
 
@@ -253,7 +285,7 @@ def move_mario(
         mario.pipe_lock_frames = 18
 
     # ── pit detection ─────────────────────────────────────────────────────
-    if mario.y > tilemap.pixel_height-TILE_SIZE:
+    if mario.y + (mario.h / 2) > tilemap.pixel_height-TILE_SIZE:
         events['fell_pit'] = True
 
     return events
@@ -587,6 +619,15 @@ def move_koopa(
         koopa.y = koopa.origin_y + math.sin(koopa.flight_phase) * KOOPA_FLY_AMPLITUDE
         return
 
+    if koopa.shell_grace_frames > 0:
+        koopa.shell_grace_frames -= 1
+    if koopa.state == KoopaState.IN_SHELL:
+        koopa.vx = 0.0
+        koopa.shell_timer -= 1
+        if koopa.shell_timer <= 0:
+            koopa.state = KoopaState.WALKING
+            koopa.vx = koopa.shell_direction * physics.goomba_speed
+
     if (
         koopa.state == KoopaState.WALKING
         and koopa.turns_at_edges
@@ -626,8 +667,10 @@ def _resolve_koopa_x(koopa: Koopa, tilemap: TileMap, walking_speed: float) -> No
             koopa.x = tile_left - koopa.w
         elif koopa.vx < 0:
             koopa.x = tile_right
-        if koopa.state == KoopaState.SHELL:
+        if koopa.state == KoopaState.IN_SHELL:
             koopa.vx = 0.0
+        elif koopa.state == KoopaState.SHELL_SLIDING:
+            koopa.vx = -koopa.vx
         else:
             koopa.vx = -walking_speed if koopa.vx > 0 else walking_speed
         break
@@ -655,12 +698,13 @@ def move_piranha_plant(plant: PiranhaPlant, mario: Mario) -> None:
     """Cycle a pipe plant vertically, pausing while Mario is near its pipe."""
     if not plant.active:
         return
-    pipe_left = plant.pipe_col * TILE_SIZE
+    pipe_centre = (plant.pipe_col-0.5) * TILE_SIZE 
     mario_near_pipe = (
-        mario.x + mario.w * 2 > pipe_left
-        and mario.x - mario.w < pipe_left + TILE_SIZE
+        mario.x + mario.w * 2 > pipe_centre
+        and mario.x - mario.w < pipe_centre + TILE_SIZE
+        and abs(mario.y - plant.exposed_y) < TILE_SIZE
     )
-    if mario_near_pipe:
+    if mario_near_pipe and plant.y > plant.hidden_y-TILE_SIZE:
         return
 
     plant.y += plant.direction * PIRANHA_SPEED

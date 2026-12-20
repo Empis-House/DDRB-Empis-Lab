@@ -15,7 +15,8 @@ try:
     from .constants import (
         TILE_SIZE, SCREEN_W, MUSHROOM_W, MUSHROOM_H,
         BULLET_BILL_W, BULLET_BILL_H, BULLET_BILL_COOLDOWN,
-        BULLET_BILL_SPEED, KOOPA_SHELL_SPEED,
+        BULLET_BILL_SPEED, KOOPA_SHELL_SPEED, KOOPA_SHELL_REANIMATION_FRAMES,
+        KOOPA_SHELL_GRACE_FRAMES,
         PhysicsProfile, get_physics_profile,
         REWARD_PER_TILE_RIGHT, REWARD_PER_TILE_LEFT,
         REWARD_KILL_ENEMY, REWARD_COIN, REWARD_MUSHROOM, REWARD_DEATH,
@@ -37,7 +38,8 @@ except ImportError:
     from constants import (
         TILE_SIZE, SCREEN_W, MUSHROOM_W, MUSHROOM_H,
         BULLET_BILL_W, BULLET_BILL_H, BULLET_BILL_COOLDOWN,
-        BULLET_BILL_SPEED, KOOPA_SHELL_SPEED,
+        BULLET_BILL_SPEED, KOOPA_SHELL_SPEED, KOOPA_SHELL_REANIMATION_FRAMES,
+        KOOPA_SHELL_GRACE_FRAMES,
         PhysicsProfile, get_physics_profile,
         REWARD_PER_TILE_RIGHT, REWARD_PER_TILE_LEFT,
         REWARD_KILL_ENEMY, REWARD_COIN, REWARD_MUSHROOM, REWARD_DEATH,
@@ -135,7 +137,7 @@ class GameState:
         Parameters
         ----------
         actions : dict
-            Keys: 'left', 'right', 'jump', 'run'  (values: bool)
+            Keys: 'left', 'right', 'jump', 'run', 'down'  (values: bool)
 
         Returns
         -------
@@ -249,6 +251,62 @@ class GameState:
             move_bullet_bill(bullet, self.tilemap)
 
         # ── Enemy interactions ────────────────────────────────────────────
+        for shell in self.koopas:
+            if shell.state != KoopaState.SHELL_SLIDING or shell.vx == 0:
+                continue
+            shell_left, shell_top = shell.x, shell.y
+            shell_right, shell_bottom = shell_left + shell.w, shell_top + shell.h
+
+            for goomba in self.goombas:
+                if (
+                    goomba.is_alive()
+                    and shell_left < goomba.x + goomba.w
+                    and shell_right > goomba.x
+                    and shell_top < goomba.y + goomba.h
+                    and shell_bottom > goomba.y
+                ):
+                    goomba.state = GoombaState.DEAD
+                    reward += self._register_enemy_kill()
+                    info['killed_goomba'] = True
+                    info['shell_kills'] = info.get('shell_kills', 0) + 1
+
+            for other in self.koopas:
+                if (
+                    other is not shell
+                    and other.is_alive()
+                    and shell_left < other.x + other.w
+                    and shell_right > other.x
+                    and shell_top < other.y + other.h
+                    and shell_bottom > other.y
+                ):
+                    other.state = KoopaState.DEAD
+                    reward += self._register_enemy_kill()
+                    info['shell_kills'] = info.get('shell_kills', 0) + 1
+
+            for plant in self.piranha_plants:
+                if (
+                    plant.active
+                    and shell_left < plant.x + plant.w
+                    and shell_right > plant.x
+                    and shell_top < plant.y + plant.h
+                    and shell_bottom > plant.y
+                ):
+                    plant.active = False
+                    reward += self._register_enemy_kill()
+                    info['shell_kills'] = info.get('shell_kills', 0) + 1
+
+            for bullet in self.bullet_bills:
+                if (
+                    bullet.active
+                    and shell_left < bullet.x + bullet.w
+                    and shell_right > bullet.x
+                    and shell_top < bullet.y + bullet.h
+                    and shell_bottom > bullet.y
+                ):
+                    bullet.active = False
+                    reward += self._register_enemy_kill()
+                    info['shell_kills'] = info.get('shell_kills', 0) + 1
+
         if events['landed']:
             self.mario.stomp_chain = 0
         stomped_any = False
@@ -272,27 +330,51 @@ class GameState:
                 self.mario, koopa, events['pre_move_bottom'], events['pre_move_vy']
             )
             if result == 'stomp':
-                if koopa.state == KoopaState.SHELL:
+                if koopa.state == KoopaState.SHELL_SLIDING:
+                    if koopa.vx:
+                        koopa.shell_direction = 1 if koopa.vx > 0 else -1
+                    koopa.state = KoopaState.IN_SHELL
                     koopa.vx = 0.0
+                    koopa.shell_timer = KOOPA_SHELL_REANIMATION_FRAMES
+                    koopa.shell_grace_frames = 0
+                elif koopa.state == KoopaState.IN_SHELL:
+                    koopa.state = KoopaState.SHELL_SLIDING
+                    koopa.shell_direction = (
+                        1 if self.mario.cx < koopa.cx else -1
+                    )
+                    koopa.vx = koopa.shell_direction * KOOPA_SHELL_SPEED
+                    koopa.shell_timer = 0
+                    koopa.shell_grace_frames = KOOPA_SHELL_GRACE_FRAMES
+                    info['kicked_shell'] = True
                 elif isinstance(koopa, FlyingKoopa) and koopa.wings:
                     koopa.wings = False
                     koopa.vy = 0.0
                     koopa.on_ground = False
                     koopa.origin_y = None
                 else:
-                    koopa.state = KoopaState.SHELL
+                    if koopa.vx:
+                        koopa.shell_direction = 1 if koopa.vx > 0 else -1
+                    koopa.state = KoopaState.IN_SHELL
                     koopa.vx = 0.0
                     koopa.vy = 0.0
+                    koopa.shell_timer = KOOPA_SHELL_REANIMATION_FRAMES
                 info['stomped_koopa'] = True
                 stomped_any = True
             elif result == 'hit':
-                if koopa.state == KoopaState.SHELL and koopa.vx == 0:
-                    koopa.vx = (
-                        KOOPA_SHELL_SPEED
-                        if self.mario.cx < koopa.cx
-                        else -KOOPA_SHELL_SPEED
+                if koopa.state == KoopaState.IN_SHELL:
+                    koopa.state = KoopaState.SHELL_SLIDING
+                    koopa.shell_direction = (
+                        1 if self.mario.cx < koopa.cx else -1
                     )
+                    koopa.vx = koopa.shell_direction * KOOPA_SHELL_SPEED
+                    koopa.shell_timer = 0
+                    koopa.shell_grace_frames = KOOPA_SHELL_GRACE_FRAMES
                     info['kicked_shell'] = True
+                elif (
+                    koopa.state == KoopaState.SHELL_SLIDING
+                    and koopa.shell_grace_frames > 0
+                ):
+                    continue
                 else:
                     hit_any = True
 
@@ -351,17 +433,32 @@ class GameState:
             col, row = bumped_block
             block_left = col * TILE_SIZE
             block_top = row * TILE_SIZE
+
+            # Función auxiliar o condición directa para saber si el enemigo está justo encima
+            def is_on_bumped_block(enemy) -> bool:
+                return (
+                    enemy.is_alive()
+                    and enemy.x < block_left + TILE_SIZE
+                    and enemy.x + enemy.w > block_left
+                    and block_top - 4 <= enemy.y + enemy.h <= block_top + 2
+                )
+
+            # 1. Goombas
             for g in self.goombas:
-                if (
-                    g.is_alive()
-                    and g.x < block_left + TILE_SIZE
-                    and g.x + g.w > block_left
-                    and g.y + g.h <= block_top + 2
-                ):
+                if is_on_bumped_block(g):
                     g.state = GoombaState.DEAD
                     reward += self._register_enemy_kill()
                     info['killed_goomba'] = True
             self.goombas = [g for g in self.goombas if g.state != GoombaState.DEAD]
+
+            # 2. Koopas 
+            for k in self.koopas:
+                if is_on_bumped_block(k):
+                    k.state = KoopaState.DEAD
+                    reward += self._register_enemy_kill()
+                    info['killed_koopa'] = True
+            self.koopas = [k for k in self.koopas if k.state != KoopaState.DEAD]
+
             info['bumped_block'] = bumped_block
 
         if events.get('brick_broken'):
@@ -598,10 +695,10 @@ class GameState:
             if spawn.kind != 'piranha' or abs(spawn.col - mario_col) <= 3:
                 continue
             exposed_y = spawn.row * TILE_SIZE
-            hidden_y = (spawn.row + 1) * TILE_SIZE
+            hidden_y = (spawn.row + 2) * TILE_SIZE
             x = spawn.col * TILE_SIZE + (TILE_SIZE - PIRANHA_W) / 2
             plants.append(PiranhaPlant(
-                x=float(x),
+                x=float(x-(TILE_SIZE/2)),
                 y=float(hidden_y),
                 pipe_col=spawn.col,
                 exposed_y=float(exposed_y),
@@ -614,6 +711,7 @@ class GameState:
         if self.mario.state == MarioState.BIG:
             feet = self.mario.y + self.mario.h
             self.mario.state = MarioState.SMALL
+            self.mario.crouching = False
             self.mario.y = feet - self.mario.h
             self.mario.invincible_frames = self.physics_profile.invincibility_frames
             self.mario.pending_growth = False

@@ -33,6 +33,7 @@ except ImportError:
 try:
     from .constants import (
         TILE_SIZE, SCREEN_W, SCREEN_H, SCREEN_TILES_W, SCREEN_TILES_H,
+        KOOPA_SHELL_WARNING_FRAMES,
         COL_SKY, COL_GROUND, COL_BRICK, COL_QUESTION, COL_QUESTION_USED, COL_COIN,
         COL_MUSHROOM,
         COL_PIPE_DARK, COL_PIPE_LITE, COL_PIPE_RED_DARK, COL_PIPE_RED_LITE,
@@ -47,6 +48,7 @@ try:
 except ImportError:
     from constants import (
         TILE_SIZE, SCREEN_W, SCREEN_H, SCREEN_TILES_W, SCREEN_TILES_H,
+        KOOPA_SHELL_WARNING_FRAMES,
         COL_SKY, COL_GROUND, COL_BRICK, COL_QUESTION, COL_QUESTION_USED, COL_COIN,
         COL_MUSHROOM,
         COL_PIPE_DARK, COL_PIPE_LITE, COL_PIPE_RED_DARK, COL_PIPE_RED_LITE,
@@ -419,7 +421,9 @@ class Renderer:
             sprite_name = "mario_dead"
         else:
             prefix = "mario_big" if mario.state == MarioState.BIG else "mario_small"
-            if not mario.on_ground:
+            if mario.crouching:
+                sprite_name = "mario_big_crouch"
+            elif not mario.on_ground:
                 sprite_name = f"{prefix}_jump"
             elif abs(mario.vx) > 0.3:
                 frame = (step // 6) % 2 + 1
@@ -437,14 +441,27 @@ class Renderer:
         # ── rectangle fallback ──
         body_color = COL_MARIO_BIG if mario.state == MarioState.BIG else COL_MARIO
         hat_h = max(6, h // 4)
-        pygame.draw.rect(surf, body_color,
-                         pygame.Rect(rx, ry + hat_h, w, h - hat_h))
-        hat_w = int(w * 0.8)
-        hat_x = rx + (w - hat_w) // 2 if mario.facing_right else rx
-        pygame.draw.rect(surf, (180, 20, 0),
-                         pygame.Rect(hat_x, ry, hat_w, hat_h))
+        if mario.crouching:
+            body_y = ry + h // 3
+            pygame.draw.rect(
+                surf, body_color, pygame.Rect(rx, body_y, w, h - h // 3)
+            )
+            hat_w = int(w * 0.9)
+            hat_x = rx if mario.facing_right else rx + w - hat_w
+            pygame.draw.rect(
+                surf, (180, 20, 0),
+                pygame.Rect(hat_x, ry + h // 6, hat_w, hat_h),
+            )
+            eye_y = body_y + 2
+        else:
+            pygame.draw.rect(surf, body_color,
+                             pygame.Rect(rx, ry + hat_h, w, h - hat_h))
+            hat_w = int(w * 0.8)
+            hat_x = rx + (w - hat_w) // 2 if mario.facing_right else rx
+            pygame.draw.rect(surf, (180, 20, 0),
+                             pygame.Rect(hat_x, ry, hat_w, hat_h))
+            eye_y = ry + hat_h + 2
         eye_x = rx + (w * 3 // 4 if mario.facing_right else w // 4)
-        eye_y = ry + hat_h + 2
         pygame.draw.circle(surf, (0, 0, 0), (eye_x, eye_y), 2)
 
     # ── Goomba drawing ────────────────────────────────────────────────────────
@@ -529,9 +546,16 @@ class Renderer:
         for koopa in gs.koopas:
             if not koopa.is_alive():
                 continue
+            if (
+                koopa.state == KoopaState.IN_SHELL
+                and koopa.shell_timer <= KOOPA_SHELL_WARNING_FRAMES
+                and koopa.shell_timer > 0
+                and (koopa.shell_timer // 5) % 2 == 0
+            ):
+                continue
             x, y = int(koopa.x) - cam_x, int(koopa.y)
             shell_color = (30, 155, 55) if not koopa.turns_at_edges else (210, 55, 45)
-            if koopa.state == KoopaState.SHELL:
+            if koopa.state in (KoopaState.IN_SHELL, KoopaState.SHELL_SLIDING):
                 pygame.draw.ellipse(
                     surf, shell_color,
                     pygame.Rect(x, y + koopa.h // 3, koopa.w, koopa.h * 2 // 3),

@@ -12,7 +12,7 @@ TILE_SIZE: int = 64          # pixels per tile (must match your renderer scale)
 TILE_SIZE_F: float = float(TILE_SIZE)
 
 # ── Screen / viewport ─────────────────────────────────────────────────────────
-SCREEN_TILES_W: int = 16     # tiles visible horizontally
+SCREEN_TILES_W: int = 26     # tiles visible horizontally
 SCREEN_TILES_H: int = 14     # tiles visible vertically  (== map height)
 SCREEN_W: int = TILE_SIZE * SCREEN_TILES_W   # 512 px
 SCREEN_H: int = TILE_SIZE * SCREEN_TILES_H   # 448 px
@@ -146,10 +146,13 @@ BULLET_BILL_H: int = int(TILE_SIZE * 0.55)
 
 KOOPA_FLY_AMPLITUDE: float = TILE_SIZE * 0.75
 KOOPA_FLY_SPEED: float = 0.08
-PIRANHA_SPEED: float = TILE_SIZE / 24
+PIRANHA_SPEED: float = TILE_SIZE / 32
 BULLET_BILL_SPEED: float = TILE_SIZE / 16
 BULLET_BILL_COOLDOWN: int = 90
-KOOPA_SHELL_SPEED: float = TILE_SIZE / 16
+KOOPA_SHELL_SPEED: float = 3.5 * _K
+KOOPA_SHELL_REANIMATION_FRAMES: int = FPS * 6
+KOOPA_SHELL_WARNING_FRAMES: int = FPS
+KOOPA_SHELL_GRACE_FRAMES: int = FPS // 8
 
 # ── Rewards ───────────────────────────────────────────────────────────────────
 REWARD_PER_TILE_RIGHT: float =  1.0     # reward for each tile advanced right

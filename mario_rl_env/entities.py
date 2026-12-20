@@ -25,7 +25,9 @@ class GoombaState(Enum):
 
 class KoopaState(Enum):
     WALKING = auto()
-    SHELL = auto()
+    IN_SHELL = auto()
+    SHELL = IN_SHELL
+    SHELL_SLIDING = auto()
     DEAD = auto()
 
 
@@ -39,6 +41,7 @@ class Mario:
     on_ground: bool = False
     facing_right: bool = True
     running: bool = False
+    crouching: bool = False
     jump_buffer: int = 0         # frames of buffered jump input
     coyote_time: int = 0         # frames of coyote time for jumps
     previous_jump: bool = False
@@ -75,7 +78,9 @@ class Mario:
             from .constants import MARIO_H, MARIO_H_BIG
         except ImportError:
             from constants import MARIO_H, MARIO_H_BIG
-        return MARIO_H_BIG if self.state == MarioState.BIG else MARIO_H
+        if self.state == MarioState.BIG:
+            return MARIO_H if self.crouching else MARIO_H_BIG
+        return MARIO_H
 
     @property
     def cx(self) -> float:
@@ -146,6 +151,9 @@ class Koopa:
     state: KoopaState = KoopaState.WALKING
     on_ground: bool = False
     turns_at_edges: bool = False
+    shell_timer: int = 0
+    shell_grace_frames: int = 0
+    shell_direction: int = -1
 
     @property
     def w(self) -> int:

@@ -319,10 +319,16 @@ def parse_tilemap(source: Union[str, pd.DataFrame, TileMap]) -> TileMap:
             )
             if support_row is None:
                 kind = "flying_koopa"
-            elif support_row == ground_row:
-                kind = "green_koopa"
             else:
-                kind = "red_koopa"
+                has_left = (
+                    col - 1 >= 0
+                    and TileType(int(tiles[support_row, col - 1])) in PLATFORM_TILES
+                )
+                has_right = (
+                    col + 1 < max_cols
+                    and TileType(int(tiles[support_row, col + 1])) in PLATFORM_TILES
+                )
+                kind = "red_koopa" if (has_left or has_right) and support_row < ground_row else "green_koopa"
         if kind is not None:
             enemy_entities.append(EnemySpawn(col, row, kind))
 

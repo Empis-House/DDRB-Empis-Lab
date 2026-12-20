@@ -1750,8 +1750,8 @@ def run(
         print("=" * 50)
         mode_info = " (Infinite Runner)" if infinite_mode else ""
         print(f"  Mario RL – Human Mode{mode_info}")
-        print("  Controls: ←/→/A/D  move   ↓/S enter pipe   Z/Space  jump")
-        print("            X/Shift  run    R  restart   Q  quit")
+        print("  Controls: ←/→/A/D  move   ↓/S crouch/pipe   Z/Space  jump")
+        print("            X/Shift/Ctrl  run    R  restart   Q  quit")
         print("=" * 50)
 
         running = True
@@ -1793,7 +1793,11 @@ def run(
                     'left':  keys[pygame.K_LEFT]  or keys[pygame.K_a],
                     'down':  keys[pygame.K_DOWN]  or keys[pygame.K_s],
                     'jump':  keys[pygame.K_z]     or keys[pygame.K_SPACE],
-                    'run':   keys[pygame.K_x]     or keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT],
+                    'run': (
+                        keys[pygame.K_x] or keys[pygame.K_LSHIFT]
+                        or keys[pygame.K_RSHIFT] or keys[pygame.K_LCTRL]
+                        or keys[pygame.K_RCTRL]
+                    ),
                 }
                 if keys is not None
                 else {"right": False, "left": False, "down": False, "jump": False, "run": False}
@@ -2218,7 +2222,7 @@ def run_survival_time_trial(
         print("=" * 50)
         mode_info = " (Infinite Runner)" if infinite_mode else ""
         print(f"  Mario RL - Time Trial Survival{mode_info}")
-        print("  Controls: <-/->/A/D move, down/S pipe, Z/Space jump, X/Shift run")
+        print("  Controls: <-/->/A/D move, down/S crouch/pipe, Z/Space jump, X/Shift/Ctrl run")
         print("  Objective: survive as long as possible before the clock reaches zero")
         print("=" * 50)
 
@@ -2291,7 +2295,11 @@ def run_survival_time_trial(
                     "left": keys[pygame.K_LEFT] or keys[pygame.K_a],
                     "down": keys[pygame.K_DOWN] or keys[pygame.K_s],
                     "jump": keys[pygame.K_z] or keys[pygame.K_SPACE],
-                    "run": keys[pygame.K_x] or keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT],
+                    "run": (
+                        keys[pygame.K_x] or keys[pygame.K_LSHIFT]
+                        or keys[pygame.K_RSHIFT] or keys[pygame.K_LCTRL]
+                        or keys[pygame.K_RCTRL]
+                    ),
                 }
                 if keys is not None
                 else {"right": False, "left": False, "down": False, "jump": False, "run": False}
@@ -2972,7 +2980,7 @@ def main() -> None:
 
 
 def _actions_to_idx(actions: dict, action_map: Optional[List[dict]] = None) -> int:
-    """Map pressed controls to the matching action, rejecting unsupported combinations."""
+    """Map controls to an action, with down taking priority for crouch/pipe input."""
     if action_map is None:
         try:
             from .env import ACTION_MAP_EXTENDED
@@ -2980,6 +2988,8 @@ def _actions_to_idx(actions: dict, action_map: Optional[List[dict]] = None) -> i
             from env import ACTION_MAP_EXTENDED
         action_map = ACTION_MAP_EXTENDED
     pressed = frozenset(key for key, value in actions.items() if value)
+    if 'down' in pressed:
+        pressed = frozenset({'down'})
     reverse = {
         frozenset(key for key, value in action.items() if value): index
         for index, action in enumerate(action_map)
