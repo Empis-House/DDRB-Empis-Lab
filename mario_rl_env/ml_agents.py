@@ -382,6 +382,14 @@ class MarioNet(nn.Module):
         )
 
 
+def _bilinear_source_indices(size: int, target: int = 84) -> np.ndarray:
+    """Source indices that bilinear resizing (align_corners=False) can read."""
+    centre = (np.arange(target) + 0.5) * (size / target) - 0.5
+    # Nudge both ways so rounding inside torch can never pick an index we omitted.
+    low = np.concatenate([np.floor(centre - 1e-3), np.floor(centre + 1e-3)])
+    return np.unique(np.clip(np.concatenate([low, low + 1]), 0, size - 1)).astype(np.intp)
+
+
 class TorchDQNAgent(RLAgent):
     """Double Deep Q-Network (DDQN) agent following mario_rl_tutorial.ipynb."""
 
@@ -423,6 +431,12 @@ class TorchDQNAgent(RLAgent):
         self.curr_step = 0
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._batch_indices = torch.arange(self.batch_size, device=self.device)
+        self._last_preprocessed_obs: Optional[np.ndarray] = None
+        # (next_obs, preprocessed) from the latest observe(), reused by the next act()
+        self._next_preprocessed: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        # (height, width) → (rows, cols, scratch grayscale frame)
+        self._resize_plans: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
         # Network
         self.net = MarioNet(state_dim, action_size).float()
@@ -437,9 +451,37 @@ class TorchDQNAgent(RLAgent):
             storage=LazyMemmapStorage(memory_size, device=torch.device("cpu"))
         )
 
+    def _sampled_grayscale(self, arr: np.ndarray) -> Optional[np.ndarray]:
+        """
+        Grayscale frame of a large HxWxC image, filled only where the 84x84
+        resize samples it (the other pixels are never read).
+
+        Returns None when the shortcut does not apply: small frames, or frames
+        that may use a 0-1 range, which needs every pixel to decide.
+        """
+        height, width = arr.shape[:2]
+        if height < 336 or width < 336:
+            return None
+        plan = self._resize_plans.get((height, width))
+        if plan is None:
+            plan = (
+                _bilinear_source_indices(height)[:, None],
+                _bilinear_source_indices(width),
+                np.zeros((height, width), dtype=np.float32),
+            )
+            self._resize_plans[(height, width)] = plan
+        rows, cols, gray = plan
+        rgb = arr[rows[:, 0]][:, cols, :3].astype(np.float32)
+        sampled = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+        if not sampled.max() > 1.0:
+            return None
+        gray[rows, cols] = sampled
+        return gray
+
     def _preprocess_obs(self, obs: np.ndarray) -> np.ndarray:
         """Convert an observation to a compact uint8 4x84x84 tensor layout."""
         arr = np.asarray(obs)
+        sampled_gray = None
 
         if arr.ndim == 1:
             raise ValueError(
@@ -451,8 +493,12 @@ class TorchDQNAgent(RLAgent):
             gray = arr.astype(np.float32)
         elif arr.ndim == 3:
             if arr.shape[-1] in (3, 4):
-                rgb = arr[..., :3].astype(np.float32)
-                gray = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+                sampled_gray = self._sampled_grayscale(arr)
+                if sampled_gray is not None:
+                    gray = sampled_gray
+                else:
+                    rgb = arr[..., :3].astype(np.float32)
+                    gray = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
             elif arr.shape[-1] == 1:
                 gray = arr[..., 0].astype(np.float32)
             elif arr.shape[0] in (3, 4):
@@ -470,8 +516,8 @@ class TorchDQNAgent(RLAgent):
                 f"Unsupported observation rank for TorchDQNAgent: ndim={arr.ndim}, shape={arr.shape}"
             )
 
-        frame = torch.tensor(gray, dtype=torch.float32)
-        if frame.max().item() <= 1.0:
+        frame = torch.from_numpy(np.ascontiguousarray(gray, dtype=np.float32))
+        if sampled_gray is None and frame.max().item() <= 1.0:
             frame = frame * 255.0
 
         # Resize to the Atari-style 84x84 expected by MarioNet.
@@ -488,15 +534,26 @@ class TorchDQNAgent(RLAgent):
 
     def act(self, obs: np.ndarray) -> int:
         """Choose action using epsilon-greedy policy."""
+        cached = self._next_preprocessed
+        self._next_preprocessed = None
+        # The training loop passes observe()'s next_obs straight back to act().
+        obs_arr = (
+            cached[1] if cached is not None and cached[0] is obs
+            else self._preprocess_obs(obs)
+        )
+        self._last_preprocessed_obs = obs_arr
+
         # EXPLORE
         if np.random.rand() < self.exploration_rate:
             action_idx = np.random.randint(self.action_size)
         # EXPLOIT
         else:
-            obs_arr = self._preprocess_obs(obs)
-            obs_tensor = torch.tensor(obs_arr, device=self.device, dtype=torch.float32).unsqueeze(0) / 255.0
-            action_values = self.net(obs_tensor, model="online")
-            action_idx = torch.argmax(action_values, axis=1).item()
+            obs_tensor = torch.from_numpy(obs_arr).to(
+                self.device, dtype=torch.float32, non_blocking=True
+            ).unsqueeze(0) / 255.0
+            with torch.no_grad():
+                action_values = self.net(obs_tensor, model="online")
+                action_idx = torch.argmax(action_values, axis=1).item()
 
         # Decay exploration rate
         self.exploration_rate *= self.exploration_decay
@@ -508,8 +565,8 @@ class TorchDQNAgent(RLAgent):
 
     def cache(self, state: np.ndarray, next_state: np.ndarray, action: int, reward: float, done: bool) -> None:
         """Store experience in replay buffer."""
-        state = torch.tensor(state, dtype=torch.uint8)
-        next_state = torch.tensor(next_state, dtype=torch.uint8)
+        state = torch.from_numpy(state)
+        next_state = torch.from_numpy(next_state)
         action = torch.tensor([action], dtype=torch.long)
         reward = torch.tensor([reward], dtype=torch.float32)
         done = torch.tensor([done], dtype=torch.bool)
@@ -539,7 +596,7 @@ class TorchDQNAgent(RLAgent):
 
     def td_estimate(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
         """Compute TD estimate: Q_online(s, a)."""
-        current_Q = self.net(state, model="online")[np.arange(0, self.batch_size), action]
+        current_Q = self.net(state, model="online")[self._batch_indices, action]
         return current_Q
 
     @torch.no_grad()
@@ -547,7 +604,7 @@ class TorchDQNAgent(RLAgent):
         """Compute TD target: r + γ * Q_target(s', argmax_a Q_online(s', a))."""
         next_state_Q = self.net(next_state, model="online")
         best_action = torch.argmax(next_state_Q, axis=1)
-        next_Q = self.net(next_state, model="target")[np.arange(0, self.batch_size), best_action]
+        next_Q = self.net(next_state, model="target")[self._batch_indices, best_action]
         return (reward + (1 - done.float()) * self.gamma * next_Q).float()
 
     def update_Q_online(self, td_estimate: torch.Tensor, td_target: torch.Tensor) -> float:
@@ -597,19 +654,24 @@ class TorchDQNAgent(RLAgent):
         done: bool,
     ) -> None:
         """Store experience and learn from it."""
+        state = self._last_preprocessed_obs
+        self._last_preprocessed_obs = None
         try:
-            state = self._preprocess_obs(obs)
+            if state is None:
+                state = self._preprocess_obs(obs)
             next_state = self._preprocess_obs(next_obs)
         except ValueError as exc:
             warnings.warn(str(exc), RuntimeWarning)
             raise
 
+        self._next_preprocessed = (next_obs, next_state)
         self.cache(state, next_state, action, reward, done)
         _, _ = self.learn()
 
     def reset(self) -> None:
         """Reset any episode-specific state."""
-        pass
+        self._last_preprocessed_obs = None
+        self._next_preprocessed = None
 
     def save(self, path: str) -> None:
         """Save agent checkpoint including network state, exploration rate, and init params."""

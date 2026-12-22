@@ -109,7 +109,7 @@ env.close()
 | `features` | `(252,)`         | float32 | Mario state + tile window + 5 nearest enemies|
 | `features_layers` | `(700,)` | float32 | Features with separate landing and collider tile layers |
 | `tiles`    | `(14, 16)`       | int8    | Tile-type grid centred on Mario              |
-| `rgb`      | `(448, 512, 3)`  | uint8   | Full pixel frame (also used by renderer)     |
+| `rgb`      | `(896, 1664, 3)` | uint8   | Full pixel frame, always plain shapes (sprites only appear in the human window); pass `rgb_size=(width, height)`, e.g. `(84, 84)`, to downscale |
 
 ### Action space — `Discrete(8)`
 

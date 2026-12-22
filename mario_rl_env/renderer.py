@@ -197,6 +197,13 @@ class Renderer:
         self._overlay_box_lines: List[str] = []
         self._initialised = False
         self._sprites = _SpriteLoader()
+        self._use_sprites = True
+        # Observations are drawn straight into numpy memory: _obs_surface is a
+        # view of _obs_pixels, so no surface → array conversion is needed.
+        self._obs_pixels: Optional[np.ndarray] = None
+        self._obs_surface: Optional["pygame.Surface"] = None
+        # tile id → pre-drawn plain-shape tile
+        self._tile_stamps: Dict[int, "pygame.Surface"] = {}
 
     def set_hud_extra_line(self, text: str) -> None:
         """Set optional HUD line for caller-provided runtime diagnostics."""
@@ -228,6 +235,10 @@ class Renderer:
             self._screen = pygame.display.set_mode((window_w, window_h), pygame.RESIZABLE)
             pygame.display.set_caption("Mario RL")
         self._surface = pygame.Surface((SCREEN_W, SCREEN_H))
+        self._obs_pixels = np.zeros((SCREEN_H, SCREEN_W, 3), dtype=np.uint8)
+        self._obs_surface = pygame.image.frombuffer(
+            self._obs_pixels, (SCREEN_W, SCREEN_H), "RGB"
+        )
         self._font = pygame.font.Font(None, 15)
         self._font.set_bold(True)
         self._font_small = pygame.font.Font(None, 13)
@@ -243,6 +254,9 @@ class Renderer:
         self._initialised = False
         self._screen = None
         self._surface = None
+        self._obs_surface = None
+        self._obs_pixels = None
+        self._tile_stamps.clear()
         self._font = None
         self._font_small = None
         self._font_overlay = None
@@ -255,7 +269,34 @@ class Renderer:
         if not self._initialised:
             self.init()
 
-        surf = self._surface
+        self._draw_scene(self._surface, gs)
+        self._last_gs = gs
+
+    def get_observation_array(
+        self, gs: GameState, target_size: Optional[Tuple[int, int]] = None
+    ) -> np.ndarray:
+        """
+        Render ``gs`` as an agent observation: always plain shapes, no sprites.
+
+        Agents therefore see the same pixels whether or not a window is open.
+        Drawn on a separate surface, so the displayed frame is unaffected.
+        ``target_size`` is as in :meth:`get_rgb_array`.
+        """
+        if not self._initialised:
+            self.init()
+        self._use_sprites = False
+        try:
+            self._draw_scene(self._obs_surface, gs)
+        finally:
+            self._use_sprites = True
+        if target_size is None:
+            return self._obs_pixels.copy()
+        return _surface_to_array(self._obs_surface, target_size)
+
+    def _sprite(self, name: str, w: int, h: int) -> Optional["pygame.Surface"]:
+        return self._sprites.get(name, w, h) if self._use_sprites else None
+
+    def _draw_scene(self, surf: "pygame.Surface", gs: GameState) -> None:
         surf.fill(COL_SKY)
         #self._draw_backdrop(surf, gs)
 
@@ -267,7 +308,6 @@ class Renderer:
         self._draw_contextual_enemies(surf, gs, cam_x)
         self._draw_mushrooms(surf, gs.mushrooms, cam_x)
         self._draw_mario(surf, gs.mario, cam_x, gs.step_count)
-        self._last_gs = gs
 
     def flip(self, fps: int = 60) -> None:
         """Blit surface → screen and tick clock."""
@@ -308,11 +348,19 @@ class Renderer:
         if self._clock:
             self._clock.tick(fps)
 
-    def get_rgb_array(self) -> np.ndarray:
-        """Return the rendered frame as (H, W, 3) uint8 numpy array."""
+    def get_rgb_array(
+        self, target_size: Optional[Tuple[int, int]] = None
+    ) -> np.ndarray:
+        """
+        Return the rendered frame as (H, W, 3) uint8 numpy array.
+
+        ``target_size`` is an optional (width, height), as in pygame. The frame
+        is resized by SDL (nearest neighbour) before being copied to numpy; the
+        internal surface is left untouched.
+        """
         if not self._initialised:
             self.init()
-        return pygame.surfarray.array3d(self._surface).transpose(1, 0, 2)
+        return _surface_to_array(self._surface, target_size)
 
     # ── Camera ────────────────────────────────────────────────────────────────
 
@@ -347,60 +395,96 @@ class Renderer:
         col_hi = min(col_lo + SCREEN_TILES_W + 1, tm.width)
         row_hi = tm.height
 
-        for row in range(row_hi):
-            for col in range(col_lo, col_hi):
-                t = TileType(int(tm.tiles[row, col]))
-                if t == TileType.AIR:
-                    continue
-                rx = col * TILE_SIZE - cam_x
+        visible = tm.tiles[:row_hi, col_lo:col_hi].tolist()
+        x0 = col_lo * TILE_SIZE - cam_x
+
+        if not self._use_sprites:
+            stamps = self._tile_stamps
+            blits = []
+            # pygame paints a 1px outline two pixels thick when only two pixels
+            # of the tile are on screen.  Draw those edge tiles directly so
+            # observations stay identical to drawing every tile from scratch.
+            sliver_x = (2 - TILE_SIZE, SCREEN_W - 2)
+            for row, tile_ids in enumerate(visible):
                 ry = row * TILE_SIZE
-                rect = pygame.Rect(rx, ry, TILE_SIZE, TILE_SIZE)
+                for i, tile_id in enumerate(tile_ids):
+                    if tile_id:  # 0 is AIR
+                        rx = x0 + i * TILE_SIZE
+                        if rx in sliver_x:
+                            self._draw_tile(surf, TileType(tile_id), rx, ry)
+                            continue
+                        stamp = stamps.get(tile_id)
+                        if stamp is None:
+                            stamp = self._make_tile_stamp(tile_id)
+                        blits.append((stamp, (rx, ry)))
+            surf.blits(blits, False)
+            return
 
-                # ── sprite path ──
-                sprite_name = _TILE_SPRITE.get(t)
-                if sprite_name:
-                    spr = self._sprites.get(sprite_name, TILE_SIZE, TILE_SIZE)
-                    if spr is not None:
-                        surf.blit(spr, (rx, ry))
-                        continue
-
-                # ── rectangle fallback ──
-                color = TILE_COLORS.get(t, COL_GROUND)
-                pygame.draw.rect(surf, color, rect)
-                pygame.draw.rect(surf, _darken(color, 0.7), rect, 1)
-
-                if t in (TileType.QUESTION, TileType.QUESTION_MUSHROOM):
-                    _blit_char(surf, '?', rx, ry, COL_HUD_BG, TILE_SIZE)
-                elif t == TileType.CANNON_HEAD:
-                    _blit_char(surf, 'B', rx, ry, COL_WHITE, TILE_SIZE)
-                elif t == TileType.CANNON_BODY:
-                    _blit_char(surf, 'b', rx, ry, COL_WHITE, TILE_SIZE)
-
-                if t == TileType.COIN:
-                    coin_r = max(4, TILE_SIZE // 4)
-                    pygame.draw.circle(
-                        surf,
-                        (255, 245, 90),
-                        (rx + TILE_SIZE // 2, ry + TILE_SIZE // 2),
-                        coin_r,
+        for row, tile_ids in enumerate(visible):
+            for i, tile_id in enumerate(tile_ids):
+                if tile_id:
+                    self._draw_tile(
+                        surf, TileType(tile_id), x0 + i * TILE_SIZE, row * TILE_SIZE
                     )
 
-                if t in (
-                    TileType.PIPE_TOP_LEFT,
-                    TileType.PIPE_LEFT,
-                    TileType.PIPE_RED_TOP_LEFT,
-                    TileType.PIPE_RED_LEFT,
-                    TileType.PIPE_BLUE_TOP_LEFT,
-                    TileType.PIPE_BLUE_LEFT,
-                ):
-                    stripe = pygame.Rect(rx + 4, ry + 4,
-                                        TILE_SIZE // 5, TILE_SIZE - 8)
-                    stripe_color = (120, 220, 100)
-                    if t in (TileType.PIPE_RED_TOP_LEFT, TileType.PIPE_RED_LEFT):
-                        stripe_color = (255, 170, 170)
-                    elif t in (TileType.PIPE_BLUE_TOP_LEFT, TileType.PIPE_BLUE_LEFT):
-                        stripe_color = (180, 210, 255)
-                    pygame.draw.rect(surf, stripe_color, stripe)
+    def _make_tile_stamp(self, tile_id: int) -> "pygame.Surface":
+        """Draw a plain-shape tile once so later frames only need to copy it."""
+        # Draw in the default format first: glyph edges blend to slightly
+        # different colours on a 24-bit surface such as _obs_surface.
+        stamp = pygame.Surface((TILE_SIZE, TILE_SIZE))
+        self._draw_tile(stamp, TileType(tile_id), 0, 0)
+        stamp = stamp.convert(self._obs_surface)
+        self._tile_stamps[tile_id] = stamp
+        return stamp
+
+    def _draw_tile(self, surf: "pygame.Surface", t: TileType, rx: int, ry: int) -> None:
+        rect = pygame.Rect(rx, ry, TILE_SIZE, TILE_SIZE)
+
+        # ── sprite path ──
+        sprite_name = _TILE_SPRITE.get(t)
+        if sprite_name:
+            spr = self._sprite(sprite_name, TILE_SIZE, TILE_SIZE)
+            if spr is not None:
+                surf.blit(spr, (rx, ry))
+                return
+
+        # ── rectangle fallback ──
+        color = TILE_COLORS.get(t, COL_GROUND)
+        pygame.draw.rect(surf, color, rect)
+        pygame.draw.rect(surf, _darken(color, 0.7), rect, 1)
+
+        if t in (TileType.QUESTION, TileType.QUESTION_MUSHROOM):
+            _blit_char(surf, '?', rx, ry, COL_HUD_BG, TILE_SIZE)
+        elif t == TileType.CANNON_HEAD:
+            _blit_char(surf, 'B', rx, ry, COL_WHITE, TILE_SIZE)
+        elif t == TileType.CANNON_BODY:
+            _blit_char(surf, 'b', rx, ry, COL_WHITE, TILE_SIZE)
+
+        if t == TileType.COIN:
+            coin_r = max(4, TILE_SIZE // 4)
+            pygame.draw.circle(
+                surf,
+                (255, 245, 90),
+                (rx + TILE_SIZE // 2, ry + TILE_SIZE // 2),
+                coin_r,
+            )
+
+        if t in (
+            TileType.PIPE_TOP_LEFT,
+            TileType.PIPE_LEFT,
+            TileType.PIPE_RED_TOP_LEFT,
+            TileType.PIPE_RED_LEFT,
+            TileType.PIPE_BLUE_TOP_LEFT,
+            TileType.PIPE_BLUE_LEFT,
+        ):
+            stripe = pygame.Rect(rx + 4, ry + 4,
+                                TILE_SIZE // 5, TILE_SIZE - 8)
+            stripe_color = (120, 220, 100)
+            if t in (TileType.PIPE_RED_TOP_LEFT, TileType.PIPE_RED_LEFT):
+                stripe_color = (255, 170, 170)
+            elif t in (TileType.PIPE_BLUE_TOP_LEFT, TileType.PIPE_BLUE_LEFT):
+                stripe_color = (180, 210, 255)
+            pygame.draw.rect(surf, stripe_color, stripe)
 
     # ── Mario drawing ─────────────────────────────────────────────────────────
 
@@ -431,7 +515,7 @@ class Renderer:
             else:
                 sprite_name = f"{prefix}_stand"
 
-        spr = self._sprites.get(sprite_name, w, h)
+        spr = self._sprite(sprite_name, w, h)
         if spr is not None:
             if not mario.facing_right:
                 spr = pygame.transform.flip(spr, True, False)
@@ -499,7 +583,7 @@ class Renderer:
             ry = int(g.y)
 
             if g.state == GoombaState.SQUISHED:
-                spr = self._sprites.get("goomba_squish", g.w, max(4, g.h // 3))
+                spr = self._sprite("goomba_squish", g.w, max(4, g.h // 3))
                 if spr is not None:
                     surf.blit(spr, (rx, ry + g.h - max(4, g.h // 3)))
                     continue
@@ -508,7 +592,7 @@ class Renderer:
                                  pygame.Rect(rx, ry + g.h - sq_h, g.w, sq_h))
             else:
                 frame = (getattr(g, "_step", 0) // 10) % 2 + 1
-                spr = self._sprites.get(f"goomba_walk{frame}", g.w, g.h)
+                spr = self._sprite(f"goomba_walk{frame}", g.w, g.h)
                 if spr is not None:
                     surf.blit(spr, (rx, ry))
                     continue
@@ -689,15 +773,38 @@ class Renderer:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _surface_to_array(
+    surf: "pygame.Surface", target_size: Optional[Tuple[int, int]]
+) -> np.ndarray:
+    if target_size is not None:
+        surf = pygame.transform.scale(surf, target_size)
+    return pygame.surfarray.array3d(surf).transpose(1, 0, 2)
+
+
 def _darken(color: Tuple, factor: float) -> Tuple:
     return tuple(int(c * factor) for c in color)
+
+
+_CHAR_FONTS: Dict[int, "pygame.font.Font"] = {}
+
+
+def _char_font(size: int) -> "pygame.font.Font":
+    """Return the cached bold default font of the given size."""
+    font = _CHAR_FONTS.get(size)
+    if font is None:
+        font = pygame.font.Font(None, size)
+        font.set_bold(True)
+        if not _CHAR_FONTS:
+            # Fonts are unusable after pygame.quit(), even if pygame is re-initialised.
+            pygame.register_quit(_CHAR_FONTS.clear)
+        _CHAR_FONTS[size] = font
+    return font
 
 
 def _blit_char(surf: "pygame.Surface", char: str,
                tx: int, ty: int, color, size: int) -> None:
     try:
-        font = pygame.font.Font(None, size - 4)
-        font.set_bold(True)
+        font = _char_font(size - 4)
         label = font.render(char, True, color)
         surf.blit(label, (tx + (size - label.get_width()) // 2,
                           ty + (size - label.get_height()) // 2))

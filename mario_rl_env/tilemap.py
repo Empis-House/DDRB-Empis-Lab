@@ -26,6 +26,11 @@ from typing import List, Tuple, Set, Union
 import numpy as np
 import pandas as pd
 
+try:
+    from .constants import TILE_SIZE
+except ImportError:
+    from constants import TILE_SIZE
+
 
 class TileType(IntEnum):
     AIR            = 0
@@ -105,6 +110,11 @@ SOLID_TILES: Set[TileType] = {
     TileType.CANNON_HEAD,
 }
 
+# Lookups indexed by the integer stored in TileMap.tiles.  They avoid building
+# and hashing an enum member for every tile the collision code inspects.
+_TILE_BY_ID: Tuple[TileType, ...] = tuple(TileType)
+_SOLID_BY_ID: Tuple[bool, ...] = tuple(t in SOLID_TILES for t in TileType)
+
 PLATFORM_TILES: Set[TileType] = {
     TileType.GROUND,
     TileType.BRICK,
@@ -148,18 +158,10 @@ class TileMap:
 
     @property
     def pixel_width(self) -> int:
-        try:
-            from .constants import TILE_SIZE
-        except ImportError:
-            from constants import TILE_SIZE
         return self.width * TILE_SIZE
 
     @property
     def pixel_height(self) -> int:
-        try:
-            from .constants import TILE_SIZE
-        except ImportError:
-            from constants import TILE_SIZE
         return self.height * TILE_SIZE
 
     def clone(self) -> "TileMap":
@@ -182,10 +184,14 @@ class TileMap:
             return TileType.GROUND   # solid floor below level
         if col < 0 or col >= self.width or row < 0:
             return TileType.AIR
-        return TileType(int(self.tiles[row, col]))
+        return _TILE_BY_ID[self.tiles.item(row, col)]
 
     def is_solid(self, col: int, row: int) -> bool:
-        return self.get(col, row) in SOLID_TILES
+        if row >= self.height:
+            return True
+        if col < 0 or col >= self.width or row < 0:
+            return False
+        return _SOLID_BY_ID[self.tiles.item(row, col)]
 
     def hit_block(self, col: int, row: int) -> bool:
         """

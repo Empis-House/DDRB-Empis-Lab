@@ -3,7 +3,8 @@ env.py – Gymnasium-compatible Super Mario Bros. environment.
 
 ────────────────────────────────────────────────────────────────
 Observation modes (set via ``obs_mode`` constructor arg):
-  'rgb'      – (H, W, 3) uint8 raw pixel frame (default)
+  'rgb'      – (H, W, 3) uint8 raw pixel frame (default; see ``rgb_size``).
+               Always drawn as plain shapes, even when the window shows sprites.
   'tiles'    – (OBS_TILES_H, OBS_TILES_W) int8 tile-type window around Mario
   'features' – 1-D float32 vector of hand-crafted features (fast for training)
 
@@ -51,6 +52,7 @@ try:
         MAX_STEPS_PER_EPISODE,
         PhysicsProfile, get_physics_profile,
     )
+    from .entities import MarioState
     from .tilemap import TileMap, TileType, SOLID_TILES, parse_tilemap
     from .game_state import GameState
     from .renderer import Renderer
@@ -61,6 +63,7 @@ except ImportError:
         MAX_STEPS_PER_EPISODE,
         PhysicsProfile, get_physics_profile,
     )
+    from entities import MarioState
     from tilemap import TileMap, TileType, SOLID_TILES, parse_tilemap
     from game_state import GameState
     from renderer import Renderer
@@ -102,6 +105,14 @@ N_FEATURES_LAYERS = 2 + 2 + 1 + 1 + 1 + 1 + OBS_TILES_H * OBS_TILES_W * 3 + 4 * 
 # + collider mask layer
 # + up to 5 nearest goomba (dx, dy, vx, exists)
 
+# Solidity lookup indexed by TileType int value: _SOLID_LUT[tiles] -> bool array
+_SOLID_LUT = np.zeros(max(TileType) + 1, dtype=bool)
+_SOLID_LUT[[int(t) for t in SOLID_TILES]] = True
+
+_MARIO_STATE_FEATURE = {
+    MarioState.SMALL: 0.0, MarioState.BIG: 1.0, MarioState.DEAD: 2.0,
+}
+
 
 class MarioEnv(gym.Env):
     """
@@ -119,6 +130,9 @@ class MarioEnv(gym.Env):
         None      – fully headless, no rendering
     fps : int
         Frames per second cap (only applied in 'human' mode).
+    rgb_size : tuple[int, int] | None
+        Optional (width, height) for 'rgb' observations, e.g. (84, 84).
+        None keeps the native resolution. Does not affect render().
     """
 
     metadata = {"render_modes": ["human", "rgb_array"], "render_fps": FPS}
@@ -131,12 +145,20 @@ class MarioEnv(gym.Env):
         fps: int = FPS,
         physics_profile: PhysicsProfile | str = "nes",
         action_set: str = "default",
+        rgb_size: Optional[Tuple[int, int]] = None,
     ):
         super().__init__()
         assert obs_mode in ("rgb", "tiles", "features", "features_layers"), \
             f"obs_mode must be 'rgb', 'tiles', 'features', or 'features_layers'. Got: {obs_mode}"
 
+        if rgb_size is not None:
+            rgb_w, rgb_h = (int(v) for v in rgb_size)
+            if rgb_w <= 0 or rgb_h <= 0:
+                raise ValueError(f"rgb_size must be positive (width, height). Got: {rgb_size}")
+            rgb_size = (rgb_w, rgb_h)
+
         self.obs_mode = obs_mode
+        self.rgb_size = rgb_size
         self.render_mode = render_mode
         self.fps = fps
         self.physics_profile = get_physics_profile(physics_profile)
@@ -159,9 +181,10 @@ class MarioEnv(gym.Env):
         self.action_space = spaces.Discrete(len(self.action_map))
 
         if obs_mode == "rgb":
+            obs_w, obs_h = rgb_size or (SCREEN_W, SCREEN_H)
             self.observation_space = spaces.Box(
                 low=0, high=255,
-                shape=(SCREEN_H, SCREEN_W, 3),
+                shape=(obs_h, obs_w, 3),
                 dtype=np.uint8,
             )
         elif obs_mode == "tiles":
@@ -182,6 +205,11 @@ class MarioEnv(gym.Env):
                 shape=(N_FEATURES,),
                 dtype=np.float32,
             )
+
+        # Reusable scratch buffers for _make_feature_obs (which returns copies).
+        # Both exist because the layout is chosen per call, not only by obs_mode.
+        self._obs_buf = np.zeros(N_FEATURES, dtype=np.float32)
+        self._obs_buf_layers = np.zeros(N_FEATURES_LAYERS, dtype=np.float32)
 
     def _load_tilemap(self, map_path: Any) -> None:
         self._tilemap_source = parse_tilemap(map_path)
@@ -277,32 +305,41 @@ class MarioEnv(gym.Env):
             self._renderer = Renderer(headless=True)
         if not self._renderer._initialised:
             self._renderer.init()
-        self._renderer.draw(self._gs)
-        return self._renderer.get_rgb_array()
+        return self._renderer.get_observation_array(self._gs, target_size=self.rgb_size)
+
+    def _tile_window(self, n_rows: int = OBS_TILES_H) -> np.ndarray:
+        """
+        Copy the n_rows × OBS_TILES_W int8 tile window around Mario.
+
+        Out-of-bounds cells match TileMap.get(): GROUND at or below the bottom
+        of the map (in any column), AIR (0) above it and to either side.
+        """
+        gs = self._gs
+        tm = gs.tilemap
+        top = int(gs.mario.cy // TILE_SIZE) - OBS_TILES_H // 2
+        left = int(gs.cam_x // TILE_SIZE)
+
+        window = np.zeros((n_rows, OBS_TILES_W), dtype=np.int8)
+        r0, r1 = max(top, 0), min(top + n_rows, tm.height)
+        c0, c1 = max(left, 0), min(left + OBS_TILES_W, tm.width)
+        if r0 < r1 and c0 < c1:
+            window[r0 - top:r1 - top, c0 - left:c1 - left] = tm.tiles[r0:r1, c0:c1]
+        window[max(tm.height - top, 0):] = TileType.GROUND
+        return window
 
     def _make_tile_obs(self) -> np.ndarray:
         """
         Build a OBS_TILES_H × OBS_TILES_W int8 grid centred on Mario.
-        AIR (0) is used for tiles outside the map boundary.
+        Out-of-bounds tiles follow TileMap.get(): GROUND below the map, else AIR.
         Enemy positions are encoded as a special value (len(TileType)).
         """
         gs = self._gs
         mario = gs.mario
-        tm = gs.tilemap
-
-        # Mario's tile
-        mario_col = int(mario.cx // TILE_SIZE)
         mario_row = int(mario.cy // TILE_SIZE)
-
         start_col = gs.cam_x // TILE_SIZE
         half_h = OBS_TILES_H // 2
 
-        grid = np.zeros((OBS_TILES_H, OBS_TILES_W), dtype=np.int8)
-        for ri, row in enumerate(range(mario_row - half_h,
-                                        mario_row - half_h + OBS_TILES_H)):
-            for ci, col in enumerate(range(start_col,
-                                            start_col + OBS_TILES_W)):
-                grid[ri, ci] = int(tm.get(col, row))
+        grid = self._tile_window()
 
         # Overlay dynamic enemies using the existing enemy observation value.
         ENEMY_TILE_VAL = int8_clamp(len(TileType))
@@ -342,13 +379,6 @@ class MarioEnv(gym.Env):
           last 20:  up to 5 nearest enemies
                     per enemy: [exists, dx/screen_w, dy/screen_h, horizontal direction]
         """
-        try:
-            from .constants import SCREEN_W, SCREEN_H
-            from .entities import MarioState
-        except ImportError:
-            from constants import SCREEN_W, SCREEN_H
-            from entities import MarioState
-
         gs = self._gs
         mario = gs.mario
         tm = gs.tilemap
@@ -359,26 +389,29 @@ class MarioEnv(gym.Env):
         ph = tm.pixel_height or 1
         n_tiles = max(1, len(TileType))
 
-        feats: List[float] = [
-            mario.x / pw,
-            mario.y / ph,
-            np.clip(mario.vx / run_speed, -1, 1),
-            np.clip(mario.vy / max_fall_speed, -1, 1),
-            float(mario.on_ground),
-            mario.coins / 100.0,
-            mario.kills / 50.0,
-            {'SMALL': 0.0, 'BIG': 1.0, 'DEAD': 2.0}.get(mario.state.name, 0.0),
-        ]
+        buf = self._obs_buf_layers if include_structural_layers else self._obs_buf
+        buf[0] = mario.x / pw
+        buf[1] = mario.y / ph
+        buf[2] = min(max(mario.vx / run_speed, -1.0), 1.0)
+        buf[3] = min(max(mario.vy / max_fall_speed, -1.0), 1.0)
+        buf[4] = float(mario.on_ground)
+        buf[5] = mario.coins / 100.0
+        buf[6] = mario.kills / 50.0
+        buf[7] = _MARIO_STATE_FEATURE[mario.state]
+        pos = 8
 
         # tile window
-        tile_grid = self._make_tile_obs().flatten().astype(np.float32) / n_tiles
-        feats.extend(tile_grid.tolist())
+        n_cells = OBS_TILES_H * OBS_TILES_W
+        tile_feats = buf[pos:pos + n_cells]
+        tile_feats[:] = self._make_tile_obs().ravel()
+        tile_feats /= n_tiles
+        pos += n_cells
 
         if include_structural_layers:
-            landing_mask = self._make_landing_mask().flatten().astype(np.float32)
-            collider_mask = self._make_collider_mask().flatten().astype(np.float32)
-            feats.extend(landing_mask.tolist())
-            feats.extend(collider_mask.tolist())
+            buf[pos:pos + n_cells] = self._make_landing_mask().ravel()
+            pos += n_cells
+            buf[pos:pos + n_cells] = self._make_collider_mask().ravel()
+            pos += n_cells
 
         # nearest 5 dynamic enemies
         alive = [
@@ -389,59 +422,26 @@ class MarioEnv(gym.Env):
             if enemy.is_alive()
         ]
         alive.sort(key=lambda g: abs(g.cx - mario.cx))
-        for i in range(5):
-            if i < len(alive):
-                g = alive[i]
-                feats += [
-                    1.0,
-                    (g.cx - mario.cx) / SCREEN_W,
-                    (g.cy - mario.cy) / SCREEN_H,
-                    1.0 if getattr(g, 'vx', 0.0) > 0 else -1.0,
-                ]
-            else:
-                feats += [0.0, 0.0, 0.0, 0.0]
+        buf[pos:] = 0.0  # clear enemy slots left over from the previous call
+        for g in alive[:5]:
+            buf[pos] = 1.0
+            buf[pos + 1] = (g.cx - mario.cx) / SCREEN_W
+            buf[pos + 2] = (g.cy - mario.cy) / SCREEN_H
+            buf[pos + 3] = 1.0 if getattr(g, 'vx', 0.0) > 0 else -1.0
+            pos += 4
 
-        return np.array(feats, dtype=np.float32)
+        return buf.copy()
 
     def _make_landing_mask(self) -> np.ndarray:
         """Return a dense landing surface mask in Mario's local tile window."""
-        gs = self._gs
-        mario = gs.mario
-        tm = gs.tilemap
-
-        mario_col = int(mario.cx // TILE_SIZE)
-        mario_row = int(mario.cy // TILE_SIZE)
-        start_col = gs.cam_x // TILE_SIZE
-        half_h = OBS_TILES_H // 2
-
-        mask = np.zeros((OBS_TILES_H, OBS_TILES_W), dtype=np.float32)
-        for ri, row in enumerate(range(mario_row - half_h,
-                                        mario_row - half_h + OBS_TILES_H)):
-            for ci, col in enumerate(range(start_col,
-                                            start_col + OBS_TILES_W)):
-                if tm.get(col, row) == TileType.AIR and tm.get(col, row + 1) in SOLID_TILES:
-                    mask[ri, ci] = 1.0
-        return mask
+        # One extra row so every window cell can see the tile beneath it.
+        tiles = self._tile_window(OBS_TILES_H + 1)
+        landing = (tiles[:-1] == TileType.AIR) & _SOLID_LUT[tiles[1:]]
+        return landing.astype(np.float32)
 
     def _make_collider_mask(self) -> np.ndarray:
         """Return a binary collider mask for solid terrain in Mario's local tile window."""
-        gs = self._gs
-        mario = gs.mario
-        tm = gs.tilemap
-
-        mario_col = int(mario.cx // TILE_SIZE)
-        mario_row = int(mario.cy // TILE_SIZE)
-        start_col = gs.cam_x // TILE_SIZE
-        half_h = OBS_TILES_H // 2
-
-        mask = np.zeros((OBS_TILES_H, OBS_TILES_W), dtype=np.float32)
-        for ri, row in enumerate(range(mario_row - half_h,
-                                        mario_row - half_h + OBS_TILES_H)):
-            for ci, col in enumerate(range(start_col,
-                                            start_col + OBS_TILES_W)):
-                if tm.get(col, row) in SOLID_TILES:
-                    mask[ri, ci] = 1.0
-        return mask
+        return _SOLID_LUT[self._tile_window()].astype(np.float32)
 
     # ── Utility ───────────────────────────────────────────────────────────────
 

@@ -12,7 +12,8 @@ Tile coordinates are (col, row) integers.
 
 from __future__ import annotations
 import math
-from typing import Tuple, Optional
+from math import floor
+from typing import List, Optional, Tuple
 
 try:
     from .constants import (
@@ -45,18 +46,22 @@ def _overlaps(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2) -> bool:
     return ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1
 
 
-def _tiles_for_rect(x: float, y: float, w: int, h: int):
-    """Yield (col, row) tile indices under the given AABB."""
+def _tiles_for_rect(x: float, y: float, w: int, h: int) -> List[Tuple[int, int]]:
+    """Return the (col, row) tile indices under the given AABB, row by row."""
     # Use a tiny epsilon instead of subtracting a full pixel so contact at
     # tile boundaries remains stable with sub-pixel velocities.
     eps = 1e-6
-    col_lo = int(math.floor(x / TILE_SIZE))
-    col_hi = int(math.floor((x + w - eps) / TILE_SIZE))
-    row_lo = int(math.floor(y / TILE_SIZE))
-    row_hi = int(math.floor((y + h - eps) / TILE_SIZE))
-    for row in range(row_lo, row_hi + 1):
-        for col in range(col_lo, col_hi + 1):
-            yield col, row
+    cols = range(floor(x / TILE_SIZE), floor((x + w - eps) / TILE_SIZE) + 1)
+    rows = range(floor(y / TILE_SIZE), floor((y + h - eps) / TILE_SIZE) + 1)
+    return [(col, row) for row in rows for col in cols]
+
+
+def _solid_tiles_for_rect(
+    tilemap: TileMap, x: float, y: float, w: int, h: int
+) -> List[Tuple[int, int]]:
+    """Return only the solid tiles under the given AABB, row by row."""
+    is_solid = tilemap.is_solid
+    return [tile for tile in _tiles_for_rect(x, y, w, h) if is_solid(*tile)]
 
 
 def try_grow_mario(mario: Mario, tilemap: TileMap) -> bool:
@@ -364,14 +369,11 @@ def _resolve_x(
     if mario.vx == 0:
         return None
 
-    candidates = sorted(
-        _tiles_for_rect(mario.x, mario.y, mario.w, mario.h),
-        key=lambda tile: (tile[0], tile[1]),
-        reverse=mario.vx < 0,
-    )
+    candidates = _solid_tiles_for_rect(tilemap, mario.x, mario.y, mario.w, mario.h)
+    if not candidates:
+        return None
+    candidates.sort(reverse=mario.vx < 0)
     for col, row in candidates:
-        if not tilemap.is_solid(col, row):
-            continue
         tile_x1 = col * TILE_SIZE
         tile_x2 = tile_x1 + TILE_SIZE
         tile_y1 = row * TILE_SIZE
@@ -420,7 +422,9 @@ def _resolve_y(
     if mario.vy == 0:
         return coin, brick, bumped_block, hit_normal, mushroom_block
 
-    candidates = list(_tiles_for_rect(mario.x, mario.y, mario.w, mario.h))
+    candidates = _solid_tiles_for_rect(tilemap, mario.x, mario.y, mario.w, mario.h)
+    if not candidates:
+        return coin, brick, bumped_block, hit_normal, mushroom_block
     center_x = mario.x + mario.w / 2
     center_col = int(center_x // TILE_SIZE)
     candidates.sort(
@@ -431,8 +435,6 @@ def _resolve_y(
         )
     )
     for col, row in candidates:
-        if not tilemap.is_solid(col, row):
-            continue
         tile_x1 = col * TILE_SIZE
         tile_y1 = row * TILE_SIZE
         tile_x2 = tile_x1 + TILE_SIZE
@@ -749,11 +751,18 @@ def check_mario_enemy(
         'hit'    – Side/bottom collision
         None     – No collision
     """
-    if not enemy.is_alive():
+    # Most enemies are far away: reject on x before anything else.
+    ml = mario.x
+    mr = ml + mario.w
+    gl = enemy.x
+    gr = gl + enemy.w
+    if ml >= gr or mr <= gl or not enemy.is_alive():
         return None
 
-    ml, mt, mr, mb = mario.rect()
-    gl, gt, gr, gb = enemy.x, enemy.y, enemy.x + enemy.w, enemy.y + enemy.h
+    mt = mario.y
+    mb = mt + mario.h
+    gt = enemy.y
+    gb = gt + enemy.h
 
     if not _overlaps(ml, mt, mr, mb, gl, gt, gr, gb):
         return None

@@ -11,6 +11,8 @@ import copy
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
+import numpy as np
+
 try:
     from .constants import (
         TILE_SIZE, SCREEN_W, MUSHROOM_W, MUSHROOM_H,
@@ -114,9 +116,9 @@ class GameState:
         self.piranha_plants = self._spawn_piranha_plants()
         self.cannons = [
             CannonHead(col, row)
-            for row in range(self.tilemap.height)
-            for col in range(self.tilemap.width)
-            if self.tilemap.get(col, row) == TileType.CANNON_HEAD
+            for row, col in np.argwhere(
+                self.tilemap.tiles == TileType.CANNON_HEAD
+            ).tolist()
         ]
         self.bullet_bills = []
         self.mushrooms = []

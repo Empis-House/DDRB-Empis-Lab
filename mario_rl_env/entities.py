@@ -10,6 +10,22 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Tuple
 
+try:
+    from .constants import (
+        MARIO_W, MARIO_H, MARIO_H_BIG, GOOMBA_W, GOOMBA_H, KOOPA_W, KOOPA_H,
+        PIRANHA_W, PIRANHA_H, BULLET_BILL_W, BULLET_BILL_H,
+        MUSHROOM_W, MUSHROOM_H,
+    )
+except ImportError:
+    from constants import (
+        MARIO_W, MARIO_H, MARIO_H_BIG, GOOMBA_W, GOOMBA_H, KOOPA_W, KOOPA_H,
+        PIRANHA_W, PIRANHA_H, BULLET_BILL_W, BULLET_BILL_H,
+        MUSHROOM_W, MUSHROOM_H,
+    )
+
+# Hitbox sizes (w, h) are read many times per frame.  They are plain,
+# unannotated class attributes, so they are not dataclass fields.
+
 
 class MarioState(Enum):
     SMALL      = auto()   # one tile tall
@@ -64,20 +80,10 @@ class Mario:
     kills: int = 0
     lives: int = 3
 
-    @property
-    def w(self) -> int:
-        try:
-            from .constants import MARIO_W
-        except ImportError:
-            from constants import MARIO_W
-        return MARIO_W
+    w = MARIO_W
 
     @property
     def h(self) -> int:
-        try:
-            from .constants import MARIO_H, MARIO_H_BIG
-        except ImportError:
-            from constants import MARIO_H, MARIO_H_BIG
         if self.state == MarioState.BIG:
             return MARIO_H if self.crouching else MARIO_H_BIG
         return MARIO_H
@@ -111,21 +117,8 @@ class Goomba:
     squish_timer: int = 0    # frames remaining in squish animation
     on_ground: bool = False
 
-    @property
-    def w(self) -> int:
-        try:
-            from .constants import GOOMBA_W
-        except ImportError:
-            from constants import GOOMBA_W
-        return GOOMBA_W
-
-    @property
-    def h(self) -> int:
-        try:
-            from .constants import GOOMBA_H
-        except ImportError:
-            from constants import GOOMBA_H
-        return GOOMBA_H
+    w = GOOMBA_W
+    h = GOOMBA_H
 
     @property
     def cx(self) -> float:
@@ -155,21 +148,8 @@ class Koopa:
     shell_grace_frames: int = 0
     shell_direction: int = -1
 
-    @property
-    def w(self) -> int:
-        try:
-            from .constants import KOOPA_W
-        except ImportError:
-            from constants import KOOPA_W
-        return KOOPA_W
-
-    @property
-    def h(self) -> int:
-        try:
-            from .constants import KOOPA_H
-        except ImportError:
-            from constants import KOOPA_H
-        return KOOPA_H
+    w = KOOPA_W
+    h = KOOPA_H
 
     @property
     def cx(self) -> float:
@@ -210,21 +190,8 @@ class PiranhaPlant:
     direction: int = -1
     active: bool = True
 
-    @property
-    def w(self) -> int:
-        try:
-            from .constants import PIRANHA_W
-        except ImportError:
-            from constants import PIRANHA_W
-        return PIRANHA_W
-
-    @property
-    def h(self) -> int:
-        try:
-            from .constants import PIRANHA_H
-        except ImportError:
-            from constants import PIRANHA_H
-        return PIRANHA_H
+    w = PIRANHA_W
+    h = PIRANHA_H
 
     @property
     def cx(self) -> float:
@@ -252,21 +219,8 @@ class BulletBill:
     vx: float
     active: bool = True
 
-    @property
-    def w(self) -> int:
-        try:
-            from .constants import BULLET_BILL_W
-        except ImportError:
-            from constants import BULLET_BILL_W
-        return BULLET_BILL_W
-
-    @property
-    def h(self) -> int:
-        try:
-            from .constants import BULLET_BILL_H
-        except ImportError:
-            from constants import BULLET_BILL_H
-        return BULLET_BILL_H
+    w = BULLET_BILL_W
+    h = BULLET_BILL_H
 
     @property
     def cx(self) -> float:
@@ -288,21 +242,8 @@ class Mushroom:
     vy: float = 0.0
     active: bool = True
 
-    @property
-    def w(self) -> int:
-        try:
-            from .constants import MUSHROOM_W
-        except ImportError:
-            from constants import MUSHROOM_W
-        return MUSHROOM_W
-
-    @property
-    def h(self) -> int:
-        try:
-            from .constants import MUSHROOM_H
-        except ImportError:
-            from constants import MUSHROOM_H
-        return MUSHROOM_H
+    w = MUSHROOM_W
+    h = MUSHROOM_H
 
     def rect(self) -> Tuple[float, float, float, float]:
         return (self.x, self.y, self.x + self.w, self.y + self.h)
