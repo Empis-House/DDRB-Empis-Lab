@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,6 +149,31 @@ class ScopedExecutionConfig:
         return f"ScopedExecutionConfig(mode={self._mode!r}, fields={sorted(self._values)})"
 
 
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, timeout: float = 120.0, poll: float = 0.05):
+    """Cross-platform exclusive lock based on O_EXCL lock-file creation.
+
+    A lock file left behind by a crashed process is broken after ``timeout`` seconds.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(lock_path)
+                deadline = time.monotonic() + timeout
+            time.sleep(poll)
+    try:
+        os.close(fd)
+        yield
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock_path)
+
+
 class ArtifactRegistry:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
@@ -156,13 +183,24 @@ class ArtifactRegistry:
         else:
             self._data = {"schema_version": 1, "entries": []}
 
-    def _persist(self) -> None:
+    def _read_disk(self) -> Dict[str, Any]:
+        if self.path.exists():
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        return {"schema_version": 1, "entries": []}
+
+    def _persist(self, data: Dict[str, Any]) -> None:
         tmp_path = f"{self.path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(self._data, handle, indent=2)
-        if self.path.exists():
-            self.path.unlink()
-        os.replace(tmp_path, self.path)
+            json.dump(data, handle, indent=2)
+        for attempt in range(50):
+            try:
+                os.replace(tmp_path, self.path)
+                return
+            except PermissionError:
+                # Windows refuses to replace a file another process has open for reading.
+                if attempt == 49:
+                    raise
+                time.sleep(0.1)
 
     def register(
         self,
@@ -190,8 +228,13 @@ class ArtifactRegistry:
             "config_hash": config_hash,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        self._data.setdefault("entries", []).append(entry)
-        self._persist()
+        # Several runs (for example parallel training workers) share this file, so each
+        # append re-reads the file under a lock instead of overwriting a stale snapshot.
+        with _file_lock(self.path.with_name(self.path.name + ".lock")):
+            data = self._read_disk()
+            data.setdefault("entries", []).append(entry)
+            self._persist(data)
+            self._data = data
         return entry
 
     def record_run_start(

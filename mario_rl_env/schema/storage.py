@@ -18,7 +18,8 @@ class SQLiteExperimentStore:
         self.path = Path(path)
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(str(path))
+        # Parallel training workers share this database; wait for locks instead of failing fast.
+        self.connection = sqlite3.connect(str(path), timeout=120)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys = ON")
         if str(path) != ":memory:":

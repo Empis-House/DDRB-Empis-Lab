@@ -280,11 +280,11 @@ def make_classic_env(
 ) -> BenchmarkProtocolWrapper:
     if re.fullmatch(r"\d+-\d+", stage):
         filename = f"mario-{stage}.txt"
-    elif re.fullmatch(r"gen-n-\d+_\d+", stage):
+    elif re.fullmatch(r"gen[-_]n-\d+_[A-Za-z0-9]+", stage):
         filename = f"{stage}.txt"
     else:
         raise ValueError(
-            f"Stage must have the form WORLD-STAGE or gen-n-WORLD_LEVEL, got {stage!r}"
+            f"Stage must have the form WORLD-STAGE or gen_n-WORLD_LEVEL, got {stage!r}"
         )
 
     manifest_path = DOMAINS_ROOT / "domains_manifest.json"
