@@ -140,6 +140,19 @@ class SQLiteExperimentStore:
         )
         self.connection.commit()
 
+    def delete_performances_from(self, run_id: str, episode_index: int) -> int:
+        """Delete a run's episode records with ``episode_index >= episode_index``.
+
+        A resumed run replays the episodes that finished after its last resume
+        file; their old rows would otherwise violate UNIQUE(run_id, episode_index).
+        """
+        cursor = self.connection.execute(
+            "DELETE FROM performances WHERE run_id = ? AND episode_index >= ?",
+            (run_id, int(episode_index)),
+        )
+        self.connection.commit()
+        return int(cursor.rowcount)
+
     def list_performances(
         self, *, evaluation_stage: str | None = None,
         agent_name: str | None = None, split_role: str | None = None,

@@ -19,6 +19,7 @@ from .benchmark_protocol import (
     ACTION_MEANINGS,
     PROTOCOL_METADATA,
     make_classic_env,
+    protocol_metadata,
 )
 
 DEFAULT_STAGES = ("1-1", "1-2", "2-1", "4-2")
@@ -41,6 +42,9 @@ def _load_dqn_checkpoint(path: str):
         class RandomFloorAgent:
             def act(self, _observation):
                 return int(np.random.randint(len(ACTION_MEANINGS)))
+
+            def reset(self):
+                return None
         return RandomFloorAgent()
     from .ml_agents import TORCH_AVAILABLE, TorchDQNAgent
 
@@ -72,7 +76,7 @@ def _runtime_metadata() -> dict:
 def _summarize(records: List[dict]) -> dict:
     if not records:
         raise ValueError("Cannot summarize an empty evaluation")
-    return {
+    summary = {
         "episodes": len(records),
         "mean_reward": statistics.fmean(row["total_reward"] for row in records),
         "std_reward": statistics.pstdev(row["total_reward"] for row in records),
@@ -80,8 +84,25 @@ def _summarize(records: List[dict]) -> dict:
         "std_progress_tiles": statistics.pstdev(row["max_progress_tiles"] for row in records),
         "win_rate": statistics.fmean(float(row["won"]) for row in records),
         "death_rate": statistics.fmean(float(row["died"]) for row in records),
+        # "steps" = agent decisions; with a frame skip one decision spans several engine frames.
         "mean_steps": statistics.fmean(row["steps"] for row in records),
     }
+    if all("engine_frames" in row for row in records):
+        summary["mean_engine_frames"] = statistics.fmean(row["engine_frames"] for row in records)
+    return summary
+
+
+_STEP_SEMANTICS = {
+    "steps": "agent decisions (act() calls)",
+    "engine_frames": "engine frames; episode limits, stuck detection and progress are counted in these",
+}
+
+
+def _reset_agent(agent) -> None:
+    """Start a new episode for agents that keep per-episode state (e.g. a frame stack)."""
+    reset = getattr(agent, "reset", None)
+    if reset is not None:
+        reset()
 
 
 def _evaluate_checkpoint(
@@ -101,6 +122,9 @@ def _evaluate_checkpoint(
     )
 
     agent = _load_dqn_checkpoint(checkpoint_path)
+    # Evaluate with the frame skip the checkpoint was trained with.
+    frame_skip = int(getattr(agent, "frame_skip", 1))
+    env_kwargs = {"frame_skip": frame_skip} if frame_skip != 1 else {}
     run_id = f"evaluation-{agent_name}-{uuid.uuid4()}"
     evaluation_stage = (
         "stage_1_classic_baseline"
@@ -138,6 +162,7 @@ def _evaluate_checkpoint(
             stage,
             render_mode="human" if render else None,
             seed=seed + stage_index * episodes,
+            **env_kwargs,
         )
         stage_records = []
         try:
@@ -145,6 +170,7 @@ def _evaluate_checkpoint(
                 episode_started = time.perf_counter()
                 env_seed = seed + stage_index * episodes + episode
                 observation, _ = env.reset(seed=env_seed)
+                _reset_agent(agent)
                 terminated = truncated = False
                 total_reward = 0.0
                 info = {}
@@ -160,6 +186,7 @@ def _evaluate_checkpoint(
                     "episode": episode + 1,
                     "total_reward": float(total_reward),
                     "steps": steps,
+                    "engine_frames": int(episode_info.get("steps", steps)),
                     "max_progress_tiles": float(episode_info["max_progress_tiles"]),
                     "won": bool(episode_info["won"]),
                     "died": bool(episode_info["died"]),
@@ -181,7 +208,7 @@ def _evaluate_checkpoint(
                         info=info.get("episode", info),
                         episode_index=total_env_steps,
                         total_env_steps_start=total_env_steps,
-                        total_env_steps_end=total_env_steps + steps,
+                        total_env_steps_end=total_env_steps + record["engine_frames"],
                         episodes_completed_end=len(all_records),
                         episode_seconds=time.perf_counter() - episode_started,
                         total_reward=total_reward,
@@ -191,7 +218,7 @@ def _evaluate_checkpoint(
                         seed=env_seed,
                         batch_index=stage_index,
                     )
-                total_env_steps += steps
+                total_env_steps += record["engine_frames"]
         finally:
             env.close()
         per_stage[stage] = {
@@ -208,12 +235,14 @@ def _evaluate_checkpoint(
             render_mode="human" if render else None,
             seed=seed + level_index * episodes,
             obs_mode="rgb",
+            **env_kwargs,
         )
         level_records = []
         try:
             for episode in range(episodes):
                 env_seed = seed + level_index * episodes + episode
                 observation, _ = env.reset(seed=env_seed)
+                _reset_agent(agent)
                 terminated = truncated = False
                 total_reward = 0.0
                 info = {}
@@ -229,6 +258,7 @@ def _evaluate_checkpoint(
                     "episode": episode + 1,
                     "total_reward": float(total_reward),
                     "steps": steps,
+                    "engine_frames": int(episode_info.get("steps", steps)),
                     "max_progress_tiles": float(episode_info["max_progress_tiles"]),
                     "won": bool(episode_info["won"]),
                     "died": bool(episode_info["died"]),
@@ -247,6 +277,8 @@ def _evaluate_checkpoint(
     return {
         "training_environment": training_environment,
         "checkpoint": str(Path(checkpoint_path).resolve()),
+        "frame_skip": frame_skip,
+        "step_semantics": _STEP_SEMANTICS,
         "overall": _summarize(all_records),
         "stages": per_stage,
     }
@@ -337,7 +369,9 @@ def compare_checkpoints(
         "pairwise_differences": pairwise_differences,
         "limitations": [
             "All benchmark stages use fixed maps from Super_Mario_Brothers_Maps/Domains in the local Mario engine.",
-            "The protocol uses one simulation step per action and does not add frame stacking or frame skipping.",
+            "Each checkpoint is evaluated with the frame_skip it was trained with (recorded per model); "
+            "episode limits, stuck detection and progress are counted in engine frames either way.",
+            "'steps' counts agent decisions; 'engine_frames' counts engine frames.",
             "This comparison supports pixel-based DQN checkpoints with the shared eight-action output layer.",
         ],
     }
@@ -387,6 +421,82 @@ def _stage_for_training_episode(
     return stages[(episode_index // episodes_per_level_batch) % len(stages)]
 
 
+RESUME_FORMAT_VERSION = 1
+
+
+def _resume_path(checkpoint: str) -> Path:
+    """Rolling resume file next to the final checkpoint (never the final ``.pt`` itself)."""
+    return Path(f"{checkpoint}.resume")
+
+
+def _write_resume_state(path: Path, state: dict) -> None:
+    """Atomically replace the resume file: write a temp file, flush it, then ``os.replace``."""
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        with tmp_path.open("wb") as file:
+            torch.save(state, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_resume_state(path: Path) -> dict:
+    import torch
+
+    # Our own file holding NumPy/Python RNG states, so the weights-only loader cannot read it.
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    if state.get("format_version") != RESUME_FORMAT_VERSION:
+        raise ValueError(
+            f"Resume file {path} has format version {state.get('format_version')!r}; "
+            f"this code reads version {RESUME_FORMAT_VERSION}"
+        )
+    return state
+
+
+def _check_resume_config(saved: dict, current: dict, path: Path) -> None:
+    """Refuse to resume into a run whose stages, seed, level batch or hyperparameters changed."""
+    differences = []
+    for key in ("stages", "seed", "episodes_per_level_batch"):
+        if saved.get(key) != current.get(key):
+            differences.append(f"{key}: saved {saved.get(key)!r}, requested {current.get(key)!r}")
+    saved_hp = saved.get("dqn_hyperparameters", {})
+    current_hp = current["dqn_hyperparameters"]
+    for key in sorted(set(saved_hp) | set(current_hp)):
+        if saved_hp.get(key) != current_hp.get(key):
+            differences.append(
+                f"dqn_hyperparameters.{key}: saved {saved_hp.get(key)!r}, "
+                f"requested {current_hp.get(key)!r}"
+            )
+    if differences:
+        raise ValueError(
+            f"Cannot resume from {path}: the run configuration changed ("
+            + "; ".join(differences)
+            + "). Re-run with the original settings, or remove the resume file to start over."
+        )
+
+
+def _episode_row(record: dict, episode_offset: int) -> dict:
+    """The per-episode data the final report needs, small enough to keep in resume files."""
+    episode_info = record["info"]["episode"]
+    return {
+        "episode": int(record.get("global_episode", episode_offset + record["episode"])),
+        "level_id": episode_info["level_id"],
+        "total_reward": float(record["total_reward"]),
+        # decisions (act() calls); engine_frames is what the benchmark rules are counted in
+        "steps": int(record["steps"]),
+        "engine_frames": int(record.get("engine_frames", record["steps"])),
+        "won": bool(episode_info["won"]),
+        "died": bool(episode_info["died"]),
+        "max_progress_tiles": float(episode_info["max_progress_tiles"]),
+    }
+
+
 def _train_classic(args: argparse.Namespace) -> None:
     if args.agent != "torch_dqn":
         raise ValueError("Classic benchmark training currently supports --agent torch_dqn only")
@@ -403,10 +513,15 @@ def _train_classic(args: argparse.Namespace) -> None:
         or args.burnin < 0
         or args.learn_every <= 0
         or args.sync_every <= 0
+        or args.frame_skip < 1
     ):
         raise ValueError("Invalid Torch DQN hyperparameters")
+    if args.checkpoint_every < 0:
+        raise ValueError("--checkpoint-every must be a non-negative number of episodes")
 
-    from .ml_agents import AGENT_MANAGER, TORCH_AVAILABLE, run_training_loop
+    from .ml_agents import (
+        AGENT_MANAGER, TORCH_AVAILABLE, capture_rng_state, restore_rng_state, run_training_loop,
+    )
 
     if not TORCH_AVAILABLE:
         raise RuntimeError(
@@ -424,6 +539,7 @@ def _train_classic(args: argparse.Namespace) -> None:
         "burnin": args.burnin,
         "learn_every": args.learn_every,
         "sync_every": args.sync_every,
+        "frame_skip": args.frame_skip,
     }
     dqn_agent_kwargs = {
         key: value
@@ -431,7 +547,40 @@ def _train_classic(args: argparse.Namespace) -> None:
         if key != "replay_batch_size"
     }
     dqn_agent_kwargs["batch_size"] = dqn_hyperparameters["replay_batch_size"]
-    episode_cycle = count()
+    protocol = protocol_metadata(args.frame_skip)
+    run_config = {
+        "stages": list(args.stages),
+        "seed": args.seed,
+        "episodes_per_level_batch": args.episodes_per_level_batch,
+        "dqn_hyperparameters": dqn_hyperparameters,
+    }
+
+    # Resume: load and validate before anything else is created or written.
+    resume_path = _resume_path(args.checkpoint)
+    resume_state = None
+    if args.resume:
+        if resume_path.is_file():
+            resume_state = _read_resume_state(resume_path)
+            _check_resume_config(resume_state["config"], run_config, resume_path)
+            if resume_state["completed_episodes"] > args.episodes:
+                raise ValueError(
+                    f"Cannot resume from {resume_path}: it holds {resume_state['completed_episodes']} "
+                    f"completed episodes but --episodes (the total target) is {args.episodes}"
+                )
+        else:
+            print(f"--resume given but {resume_path} does not exist; starting a fresh run")
+    completed_episodes = resume_state["completed_episodes"] if resume_state else 0
+    prior_rows = list(resume_state["rows"]) if resume_state else []
+    resume_points = list(resume_state["resume_points"]) if resume_state else []
+    if resume_state:
+        resume_points.append(completed_episodes)
+        print(
+            f"Resuming {resume_state['run_id']} at episode {completed_episodes}/{args.episodes} "
+            f"from {resume_path}"
+        )
+
+    # Level rotation and per-episode seeds are functions of the global episode index.
+    episode_cycle = count(completed_episodes)
 
     def environment_factory():
         episode_index = next(episode_cycle)
@@ -443,9 +592,15 @@ def _train_classic(args: argparse.Namespace) -> None:
             ),
             render_mode="human" if args.render else None,
             seed=args.seed + episode_index,
+            frame_skip=args.frame_skip,
         )
 
-    run_id = f"classic-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    # A resumed run keeps its run_id, so all of its episodes live under one id in the
+    # store (see the orphan-row pruning below).
+    run_id = (
+        resume_state["run_id"] if resume_state
+        else f"classic-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    )
     execution_config = ExecutionConfig.resolve(
         mode="training",
         overrides={
@@ -457,7 +612,7 @@ def _train_classic(args: argparse.Namespace) -> None:
                 "stages": list(args.stages),
                 "episodes_per_level_batch": args.episodes_per_level_batch,
                 "dqn_hyperparameters": dqn_hyperparameters,
-                "benchmark_protocol": PROTOCOL_METADATA,
+                "benchmark_protocol": protocol,
             },
         },
     )
@@ -467,6 +622,13 @@ def _train_classic(args: argparse.Namespace) -> None:
         action_size=len(ACTION_MEANINGS),
         **dqn_agent_kwargs,
     )
+    total_env_steps = 0
+    if resume_state:
+        agent.load_training_state(resume_state["agent"])
+        agent._ddrb_episodes_completed = completed_episodes
+        total_env_steps = int(resume_state["total_env_steps"])
+        # Last, so the generators continue exactly where the interrupted run left them.
+        restore_rng_state(resume_state["rng"])
     agent_metadata = agent.get_snapshot_metadata()
     print(
         f"PyTorch device: {agent_metadata['execution_device']} "
@@ -474,7 +636,7 @@ def _train_classic(args: argparse.Namespace) -> None:
     )
     if agent_metadata["cuda_device_name"]:
         print(f"GPU: {agent_metadata['cuda_device_name']}")
-    registry = ArtifactRegistry(DEFAULT_REGISTRY_PATH)
+    registry = ArtifactRegistry(args.registry)
     registry.record_run_start(
         agent_name=args.agent,
         mode="training",
@@ -490,16 +652,42 @@ def _train_classic(args: argparse.Namespace) -> None:
             "cuda_available": agent_metadata["cuda_available"],
             "cuda_device_name": agent_metadata["cuda_device_name"],
             "seed_used": execution_config.seed_used,
-            "benchmark_protocol": PROTOCOL_METADATA,
+            "benchmark_protocol": protocol,
+            "resumed_from_episode": completed_episodes if resume_state else None,
         },
     )
+
+    live_rows = list(prior_rows)
+
+    def on_episode_end(record: dict) -> None:
+        live_rows.append(_episode_row(record, completed_episodes))
+        done = len(live_rows)
+        if args.checkpoint_every and done % args.checkpoint_every == 0 and done < args.episodes:
+            _write_resume_state(resume_path, {
+                "format_version": RESUME_FORMAT_VERSION,
+                "run_id": run_id,
+                "config": run_config,
+                "completed_episodes": done,
+                "total_env_steps": int(record.get("total_env_steps", 0)),
+                "agent": agent.training_state(),
+                "rng": capture_rng_state(),
+                "rows": list(live_rows),
+                "resume_points": resume_points,
+            })
+
     from .schema import SQLiteExperimentStore
 
     with SQLiteExperimentStore(args.schema_store) as experiment_store:
+        if resume_state:
+            # Episodes finished after the last resume file were stored by the dead process
+            # and are about to be played again; drop them so (run_id, episode_index) stays unique.
+            pruned = experiment_store.delete_performances_from(run_id, completed_episodes)
+            if pruned:
+                print(f"Pruned {pruned} stored episode(s) of {run_id} past episode {completed_episodes}")
         history = run_training_loop(
             environment_factory,
             agent,
-            n_episodes=args.episodes,
+            n_episodes=args.episodes - completed_episodes,
             batch_size=args.episodes_per_level_batch,
             render=args.render,
             verbose=True,
@@ -510,7 +698,11 @@ def _train_classic(args: argparse.Namespace) -> None:
             execution_config=execution_config,
             experiment_store=experiment_store,
             evaluation_stage="stage_1_classic_baseline",
+            on_episode_end=on_episode_end,
+            initial_env_steps=total_env_steps if resume_state else None,
         )
+    rows = prior_rows + [_episode_row(record, completed_episodes) for record in history]
+    training_metrics = _summarize(rows)
     payload = {
         "schema_version": 1,
         "kind": "classic_level_training",
@@ -520,26 +712,26 @@ def _train_classic(args: argparse.Namespace) -> None:
         "episodes": args.episodes,
         "episodes_per_level_batch": args.episodes_per_level_batch,
         "dqn_hyperparameters": dqn_hyperparameters,
+        "frame_skip": args.frame_skip,
+        "step_semantics": {
+            **_STEP_SEMANTICS,
+            "curr_step": "agent decisions; snapshot total_env_steps in the store is engine frames",
+            "frame_skip": args.frame_skip,
+        },
+        "total_decisions": int(agent.curr_step) if hasattr(agent, "curr_step") else None,
+        "total_engine_frames": sum(row["engine_frames"] for row in rows),
+        "resumed_at_episodes": resume_points,
+        "truncation_handling": (
+            "time-limit and stuck truncations are passed to the agent as done=True, "
+            "so they are treated as terminal (no bootstrapping)"
+        ),
         "agent_snapshot": agent.get_snapshot_metadata(),
         "seed": execution_config.seed_used,
-        "benchmark_protocol": PROTOCOL_METADATA,
+        "benchmark_protocol": protocol,
         "runtime": _runtime_metadata(),
-        "training_metrics": _summarize([
-            {
-                "total_reward": row["total_reward"],
-                "steps": row["steps"],
-                "won": row["info"]["episode"]["won"],
-                "died": row["info"]["episode"]["died"],
-                "max_progress_tiles": row["info"]["episode"]["max_progress_tiles"],
-            }
-            for row in history
-        ]),
+        "training_metrics": training_metrics,
         "episode_levels": [
-            {
-                "episode": row["episode"],
-                "level_id": row["info"]["episode"]["level_id"],
-            }
-            for row in history
+            {"episode": row["episode"], "level_id": row["level_id"]} for row in rows
         ],
         "checkpoint": str(Path(args.checkpoint).resolve()),
     }
@@ -551,6 +743,8 @@ def _train_classic(args: argparse.Namespace) -> None:
         config_hash=execution_config.config_hash(),
         metrics=payload["training_metrics"],
     )
+    # The final checkpoint and report exist, so the rolling resume file has served its purpose.
+    resume_path.unlink(missing_ok=True)
     print(f"Saved classic-training report to {args.report}")
 
 
@@ -576,7 +770,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of consecutive episodes trained on each level",
     )
     train.add_argument("--learning-rate", type=float, default=0.00025)
-    train.add_argument("--gamma", type=float, default=0.9)
+    train.add_argument("--gamma", type=float, default=0.99)
     train.add_argument("--exploration-rate", type=float, default=1.0)
     train.add_argument("--exploration-decay", type=float, default=0.99999975)
     train.add_argument("--exploration-min", type=float, default=0.1)
@@ -585,12 +779,33 @@ def _build_parser() -> argparse.ArgumentParser:
     train.add_argument("--burnin", type=int, default=1000)
     train.add_argument("--learn-every", type=int, default=3)
     train.add_argument("--sync-every", type=int, default=10000)
+    train.add_argument(
+        "--frame-skip",
+        type=int,
+        default=4,
+        help="Engine frames each action is repeated for (rewards summed). Episode limits, stuck "
+             "detection and progress stay counted in engine frames. Stored in the checkpoint and "
+             "reused when the checkpoint is evaluated.",
+    )
     train.add_argument("--seed", type=int, default=0)
     train.add_argument("--checkpoint", required=True)
     train.add_argument("--history", default="")
     train.add_argument("--report", default="benchmark/classic_training.json")
     train.add_argument("--schema-store", default="checkpoints/experiments.sqlite3")
     train.add_argument("--render", action="store_true")
+    train.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue from the rolling resume file next to --checkpoint (<checkpoint>.resume) "
+             "if it exists. --episodes is the total target, not the number still to run.",
+    )
+    train.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=100,
+        help="Write the rolling resume file every N completed episodes (0 disables)",
+    )
+    train.add_argument("--registry", default=str(DEFAULT_REGISTRY_PATH))
 
     compare = commands.add_parser(
         "compare",

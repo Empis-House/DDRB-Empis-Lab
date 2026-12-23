@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pickle
+import random
 import time
 import uuid
 import warnings
@@ -60,6 +61,7 @@ class RLAgent(abc.ABC):
             "alpha", "gamma", "epsilon", "epsilon_decay", "min_epsilon", "learning_rate",
             "exploration_rate", "exploration_decay", "exploration_min",
             "batch_size", "memory_size", "burnin", "learn_every", "sync_every", "save_every",
+            "frame_skip",
         )
         device = getattr(self, "device", None)
         is_torch_dqn = type(self).__name__ == "TorchDQNAgent"
@@ -398,7 +400,7 @@ class TorchDQNAgent(RLAgent):
         action_size: int,
         state_dim: Tuple[int, int, int] = (4, 84, 84),
         learning_rate: float = 0.00025,
-        gamma: float = 0.9,
+        gamma: float = 0.99,
         exploration_rate: float = 1.0,
         exploration_decay: float = 0.99999975,
         exploration_min: float = 0.1,
@@ -408,6 +410,7 @@ class TorchDQNAgent(RLAgent):
         learn_every: int = 3,
         sync_every: int = 10000,
         save_every: int = 100000,
+        frame_skip: int = 1,
     ) -> None:
         super().__init__(action_size=action_size)
         
@@ -428,7 +431,20 @@ class TorchDQNAgent(RLAgent):
         self.learn_every = int(learn_every)
         self.sync_every = int(sync_every)
         self.save_every = int(save_every)
+        self.memory_size = int(memory_size)
+        if int(frame_skip) < 1:
+            raise ValueError("frame_skip must be a positive integer")
+        # Engine frames per decision. The agent does not skip frames itself: the
+        # environment wrapper does. It is stored so a checkpoint is always evaluated
+        # with the frame skip it was trained with.
+        self.frame_skip = int(frame_skip)
+        # curr_step counts decisions (act() calls), not engine frames.
         self.curr_step = 0
+        # "stacked": last 4 distinct frames. "repeated": the legacy layout (one frame
+        # copied 4 times) that checkpoints saved before frame stacking were trained on.
+        self.frame_stack_mode = "stacked"
+        self._stack: Optional[np.ndarray] = None
+        self._act_obs: Optional[np.ndarray] = None
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._batch_indices = torch.arange(self.batch_size, device=self.device)
@@ -478,8 +494,8 @@ class TorchDQNAgent(RLAgent):
         gray[rows, cols] = sampled
         return gray
 
-    def _preprocess_obs(self, obs: np.ndarray) -> np.ndarray:
-        """Convert an observation to a compact uint8 4x84x84 tensor layout."""
+    def _preprocess_frame(self, obs: np.ndarray) -> np.ndarray:
+        """Convert one observation to a single uint8 84x84 grayscale frame."""
         arr = np.asarray(obs)
         sampled_gray = None
 
@@ -528,19 +544,40 @@ class TorchDQNAgent(RLAgent):
             align_corners=False,
         ).squeeze(0).squeeze(0)
 
-        # Duplicate grayscale frame into a 4-frame stack shape expected by the model.
-        stacked = frame.unsqueeze(0).repeat(4, 1, 1).clamp(0, 255).to(torch.uint8)
-        return stacked.detach().cpu().numpy()
+        return frame.clamp(0, 255).to(torch.uint8).detach().cpu().numpy()
+
+    def _preprocess_obs(self, obs: np.ndarray) -> np.ndarray:
+        """Stack for the first observation of an episode: its frame filled 4 times."""
+        frame = self._preprocess_frame(obs)
+        return np.repeat(frame[None], self.state_dim[0], axis=0)
+
+    def _push_frame(self, stack: Optional[np.ndarray], obs: np.ndarray) -> np.ndarray:
+        """Stack after ``obs``: ``stack`` shifted one frame (oldest dropped) plus the new frame."""
+        if stack is None or self.frame_stack_mode == "repeated":
+            return self._preprocess_obs(obs)
+        return np.concatenate([stack[1:], self._preprocess_frame(obs)[None]], axis=0)
+
+    @staticmethod
+    def _same_observation(a: np.ndarray, b: np.ndarray) -> bool:
+        return a is b or (a.shape == b.shape and np.array_equal(a, b))
 
     def act(self, obs: np.ndarray) -> int:
         """Choose action using epsilon-greedy policy."""
         cached = self._next_preprocessed
         self._next_preprocessed = None
-        # The training loop passes observe()'s next_obs straight back to act().
-        obs_arr = (
-            cached[1] if cached is not None and cached[0] is obs
-            else self._preprocess_obs(obs)
-        )
+        if cached is not None and self._same_observation(cached[0], obs):
+            # The training loop passes observe()'s next_obs straight back to act();
+            # observe() already advanced the stack for it.
+            obs_arr = cached[1]
+        elif self._stack is not None and self._act_obs is obs:
+            # act() called again for the observation it last saw: do not advance.
+            obs_arr = self._stack
+        else:
+            # Training without observe() (evaluation) lands here too: the stack
+            # advances once per new observation and reset() starts a new episode.
+            obs_arr = self._push_frame(self._stack, obs)
+        self._stack = obs_arr
+        self._act_obs = obs
         self._last_preprocessed_obs = obs_arr
 
         # EXPLORE
@@ -625,8 +662,10 @@ class TorchDQNAgent(RLAgent):
         if self.curr_step % self.sync_every == 0:
             self.sync_Q_target()
 
-        # Burnin period: collect experiences before learning
-        if self.curr_step < self.burnin:
+        # Burnin period: collect experiences before learning. The buffer length
+        # (not curr_step) is what matters: a resumed run restores curr_step but
+        # starts with an empty buffer.
+        if len(self.memory) < max(1, min(self.burnin, self.memory_size)):
             return None, None
 
         # Only learn every N steps
@@ -658,20 +697,25 @@ class TorchDQNAgent(RLAgent):
         self._last_preprocessed_obs = None
         try:
             if state is None:
-                state = self._preprocess_obs(obs)
-            next_state = self._preprocess_obs(next_obs)
+                state = self._push_frame(self._stack, obs)
+            # next_state is state shifted by one frame plus the new frame.
+            next_state = self._push_frame(state, next_obs)
         except ValueError as exc:
             warnings.warn(str(exc), RuntimeWarning)
             raise
 
+        self._stack = next_state
+        self._act_obs = None
         self._next_preprocessed = (next_obs, next_state)
         self.cache(state, next_state, action, reward, done)
         _, _ = self.learn()
 
     def reset(self) -> None:
-        """Reset any episode-specific state."""
+        """Start a new episode: drop the frame stack so no frame leaks across episodes."""
         self._last_preprocessed_obs = None
         self._next_preprocessed = None
+        self._stack = None
+        self._act_obs = None
 
     def save(self, path: str) -> None:
         """Save agent checkpoint including network state, exploration rate, and init params."""
@@ -686,6 +730,8 @@ class TorchDQNAgent(RLAgent):
             "exploration_rate": self.exploration_rate,
             "curr_step": self.curr_step,
             "ddrb_episodes_completed": getattr(self, "_ddrb_episodes_completed", 0),
+            "frame_skip": self.frame_skip,
+            "frame_stack_mode": self.frame_stack_mode,
             # Store init parameters for proper reconstruction
             "init_params": {
                 "action_size": self.action_size,
@@ -699,6 +745,7 @@ class TorchDQNAgent(RLAgent):
                 "learn_every": self.learn_every,
                 "sync_every": self.sync_every,
                 "save_every": self.save_every,
+                "frame_skip": self.frame_skip,
             }
         }
         
@@ -738,9 +785,53 @@ class TorchDQNAgent(RLAgent):
         if "curr_step" in checkpoint:
             agent.curr_step = int(checkpoint["curr_step"])
         agent._ddrb_episodes_completed = int(checkpoint.get("ddrb_episodes_completed", 0))
+        # Checkpoints saved before frame stacking were trained on one frame repeated 4
+        # times; keep feeding them that layout. They also predate frame_skip (1).
+        agent.frame_stack_mode = str(checkpoint.get("frame_stack_mode", "repeated"))
         
         print(f"[Agent] Loaded DDQN checkpoint from {path} (step {agent.curr_step})")
         return agent
+
+    def training_state(self) -> Dict[str, Any]:
+        """Everything but the replay buffer needed to continue training this agent."""
+        return {
+            "net": self.net.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "exploration_rate": self.exploration_rate,
+            "curr_step": self.curr_step,
+            "frame_stack_mode": self.frame_stack_mode,
+        }
+
+    def load_training_state(self, state: Dict[str, Any]) -> None:
+        """Restore :meth:`training_state`. The replay buffer stays empty (it is not saved)."""
+        self.net.load_state_dict(state["net"])
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.exploration_rate = float(state["exploration_rate"])
+        self.curr_step = int(state["curr_step"])
+        self.frame_stack_mode = str(state.get("frame_stack_mode", "stacked"))
+        self.reset()
+
+
+def capture_rng_state() -> Dict[str, Any]:
+    """Python, NumPy, Torch (and CUDA, if present) random generator states."""
+    state: Dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+    }
+    if TORCH_AVAILABLE:
+        state["torch"] = torch.get_rng_state()
+        if torch.cuda.is_available():
+            state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state: Dict[str, Any]) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    if TORCH_AVAILABLE and "torch" in state:
+        torch.set_rng_state(state["torch"])
+        if "cuda" in state and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(state["cuda"])
 
 
 class MLAgentManager:
@@ -795,7 +886,19 @@ def run_training_loop(
     experiment_store: Optional[Any] = None,
     evaluation_stage: str = "exploratory",
     split_role: Optional[str] = None,
+    on_episode_end: Optional[Callable[[Dict[str, Any]], None]] = None,
+    initial_env_steps: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
+    """Run ``n_episodes`` episodes.
+
+    ``steps`` in each record counts agent decisions (act() calls); ``engine_frames``
+    counts the engine frames those decisions spanned (they differ when the env
+    repeats actions, see ``FrameSkipWrapper``). ``total_env_steps`` in the experiment
+    store is in engine frames. ``initial_env_steps`` overrides its starting value
+    (default: ``agent.curr_step``, which equals engine frames without a frame skip).
+    ``on_episode_end`` receives each finished record (with ``global_episode`` and
+    ``total_env_steps``) after it has been stored, e.g. to write resume files.
+    """
     results: List[Dict[str, Any]] = []
     history = TrainingHistory()
     resolved_config = execution_config or ExecutionConfig.resolve(mode="training")
@@ -815,7 +918,9 @@ def run_training_loop(
     current_env = env() if is_factory else env
     episode_env = current_env
     episode_offset = int(getattr(agent, "_ddrb_episodes_completed", 0))
-    total_env_steps = int(getattr(agent, "curr_step", 0))
+    total_env_steps = int(
+        getattr(agent, "curr_step", 0) if initial_env_steps is None else initial_env_steps
+    )
     active_snapshot = None
     experiment_run_id = resolved_config.run_id or str(uuid.uuid4())
     store_split_role = split_role or {
@@ -878,6 +983,7 @@ def run_training_loop(
         agent.reset()
         total_reward = 0.0
         steps = 0
+        engine_frames = 0
         done = False
         truncated = False
 
@@ -920,7 +1026,9 @@ def run_training_loop(
 
             total_reward += float(reward)
             steps += 1
-            total_env_steps += 1
+            frames = int(info.get("frames_executed", 1)) if isinstance(info, dict) else 1
+            engine_frames += frames
+            total_env_steps += frames
             obs = next_obs
 
             if max_steps is not None and steps >= max_steps:
@@ -930,15 +1038,18 @@ def run_training_loop(
             "episode": episode,
             "total_reward": total_reward,
             "steps": steps,
+            "engine_frames": engine_frames,
             "done": done,
             "truncated": truncated,
             "info": info,
         }
         if trace_tag:
             episode_record["trace_tag"] = trace_tag
+        completed_episodes = episode_offset + episode
+        episode_record["global_episode"] = completed_episodes
+        episode_record["total_env_steps"] = total_env_steps
         results.append(episode_record)
         history.append(episode_record)
-        completed_episodes = episode_offset + episode
         agent._ddrb_episodes_completed = completed_episodes
         if experiment_store is not None and active_snapshot is not None:
             from .schema.integration import make_player_snapshot, record_episode
@@ -1016,10 +1127,14 @@ def run_training_loop(
         if history_path:
             history.save(history_path)
 
+        if on_episode_end is not None:
+            on_episode_end(episode_record)
+
         if verbose:
             print(
-                f"Episode {episode}/{n_episodes}: reward={total_reward:.2f}, "
-                f"steps={steps}, done={done}, truncated={truncated}"
+                f"Episode {completed_episodes}/{episode_offset + n_episodes}: "
+                f"reward={total_reward:.2f}, decisions={steps}, "
+                f"engine_frames={engine_frames}, done={done}, truncated={truncated}"
             )
 
     # Checkpoint updates happen exactly once, here, on run completion (not

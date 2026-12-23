@@ -55,6 +55,22 @@ PROTOCOL_METADATA = {
 }
 
 
+def protocol_metadata(frame_skip: int = 1) -> dict:
+    """PROTOCOL_METADATA with the agent-side frame skip made explicit.
+
+    Rules (episode limit, stuck limit, progress, rewards) are always measured in
+    engine frames; ``frame_skip`` only changes how many frames one decision spans.
+    """
+    metadata = dict(PROTOCOL_METADATA)
+    metadata["frames_per_action"] = int(frame_skip)
+    if int(frame_skip) != 1:
+        metadata["frame_skip_semantics"] = (
+            "each action is repeated for frames_per_action engine frames with rewards summed; "
+            "episode limits, stuck detection and progress are still counted in engine frames"
+        )
+    return metadata
+
+
 class BenchmarkProtocolWrapper(gym.Wrapper):
     """Normalize actions' experiment metrics while retaining backend physics.
 
@@ -242,6 +258,63 @@ class BenchmarkProtocolWrapper(gym.Wrapper):
         return float(info[key])
 
 
+class FrameSkipWrapper(gym.Wrapper):
+    """Repeat each action for ``frame_skip`` engine frames and sum the rewards.
+
+    It wraps a :class:`BenchmarkProtocolWrapper`, so the protocol's per-frame
+    bookkeeping (episode step limit, horizontal-stuck counter, progress, coins)
+    still runs once per engine frame and the benchmark rules do not change. The
+    repeat stops early on ``terminated`` or ``truncated``. The last frame and its
+    info are returned; ``info["frames_executed"]`` is how many engine frames this
+    decision actually consumed (1..frame_skip) and ``info["step"]`` /
+    ``info["episode"]["steps"]`` stay in engine frames.
+    """
+
+    def __init__(self, env: gym.Env, frame_skip: int) -> None:
+        super().__init__(env)
+        if int(frame_skip) < 1:
+            raise ValueError("frame_skip must be a positive integer")
+        self.frame_skip = int(frame_skip)
+
+    def step(self, action: int):
+        total_reward = 0.0
+        native_total = 0.0
+        frames = 0
+        observation = info = None
+        terminated = truncated = False
+        for _ in range(self.frame_skip):
+            observation, reward, terminated, truncated, info = self.env.step(action)
+            total_reward += float(reward)
+            native_total += float(info.get("native_reward", 0.0))
+            frames += 1
+            if terminated or truncated:
+                break
+        info = dict(info)
+        info["benchmark_reward"] = total_reward
+        info["native_reward"] = native_total
+        info["frames_executed"] = frames
+        info["frame_skip"] = self.frame_skip
+        return observation, total_reward, terminated, truncated, info
+
+    def set_auto_render(self, enabled: bool) -> None:
+        setter = getattr(self.env, "set_auto_render", None)
+        if setter is not None:
+            setter(enabled)
+
+    def __getattr__(self, name: str):
+        # Expose protocol attributes (backend, level_id, ...) of the wrapped env.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self.env, name)
+
+
+def _with_frame_skip(env: BenchmarkProtocolWrapper, frame_skip: int) -> gym.Env:
+    frame_skip = int(frame_skip)
+    if frame_skip < 1:
+        raise ValueError("frame_skip must be a positive integer")
+    return env if frame_skip == 1 else FrameSkipWrapper(env, frame_skip)
+
+
 def make_custom_env(
     map_path: Any,
     *,
@@ -249,6 +322,7 @@ def make_custom_env(
     fps: int = 60,
     obs_mode: str = "rgb",
     seed: Optional[int] = None,
+    frame_skip: int = 1,
 ) -> BenchmarkProtocolWrapper:
     from .env import MarioEnv
     from .tilemap import parse_tilemap
@@ -264,12 +338,12 @@ def make_custom_env(
     }
     digest = hashlib.sha256(tilemap.tiles.tobytes())
     digest.update(json.dumps(identity, separators=(",", ":"), sort_keys=True).encode("utf-8"))
-    return BenchmarkProtocolWrapper(
+    return _with_frame_skip(BenchmarkProtocolWrapper(
         MarioEnv(map_path=tilemap, obs_mode=obs_mode, render_mode=render_mode, fps=fps),
         backend="custom",
         seed=seed,
         level_id=f"custom:{digest.hexdigest()}",
-    )
+    ), frame_skip)
 
 
 def make_classic_env(
@@ -277,6 +351,7 @@ def make_classic_env(
     *,
     render_mode: Optional[str] = None,
     seed: Optional[int] = None,
+    frame_skip: int = 1,
 ) -> BenchmarkProtocolWrapper:
     if re.fullmatch(r"\d+-\d+", stage):
         filename = f"mario-{stage}.txt"
@@ -307,9 +382,9 @@ def make_classic_env(
     from .env import MarioEnv
 
     env = MarioEnv(map_path=str(map_path), render_mode=render_mode)
-    return BenchmarkProtocolWrapper(
+    return _with_frame_skip(BenchmarkProtocolWrapper(
         env,
         backend="local",
         seed=seed,
         level_id=f"domains:{domain}/{map_filename}",
-    )
+    ), frame_skip)

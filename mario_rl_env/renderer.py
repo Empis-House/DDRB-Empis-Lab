@@ -239,17 +239,20 @@ class Renderer:
         self._obs_surface = pygame.image.frombuffer(
             self._obs_pixels, (SCREEN_W, SCREEN_H), "RGB"
         )
-        self._font = pygame.font.Font(None, 15)
-        self._font.set_bold(True)
-        self._font_small = pygame.font.Font(None, 13)
-        self._font_overlay = pygame.font.Font(None, 18)
-        self._font_overlay.set_bold(True)
+        # Fonts are shared process-wide: each Font(None, ...) holds an open file
+        # handle, so creating them per renderer leaks descriptors over long runs.
+        self._font = _shared_font(15, bold=True)
+        self._font_small = _shared_font(13)
+        self._font_overlay = _shared_font(18, bold=True)
         self._clock = pygame.time.Clock()
         _init_tile_sprite_map()
         self._initialised = True
 
     def close(self) -> None:
-        if self._initialised and _PYGAME_AVAILABLE and pygame.get_init():
+        # Headless (training) renderers are created/closed every episode; keep
+        # pygame initialised for them so fonts/handles are reused, not reopened.
+        if (self._initialised and not self.headless
+                and _PYGAME_AVAILABLE and pygame.get_init()):
             pygame.quit()
         self._initialised = False
         self._screen = None
@@ -786,6 +789,21 @@ def _darken(color: Tuple, factor: float) -> Tuple:
 
 
 _CHAR_FONTS: Dict[int, "pygame.font.Font"] = {}
+_SHARED_FONTS: Dict[Tuple[int, bool], "pygame.font.Font"] = {}
+
+
+def _shared_font(size: int, bold: bool = False) -> "pygame.font.Font":
+    """Return a process-wide cached default font (one open file handle each)."""
+    key = (size, bold)
+    font = _SHARED_FONTS.get(key)
+    if font is None:
+        font = pygame.font.Font(None, size)
+        font.set_bold(bold)
+        if not _SHARED_FONTS:
+            # Fonts are unusable after pygame.quit(); drop the cache then.
+            pygame.register_quit(_SHARED_FONTS.clear)
+        _SHARED_FONTS[key] = font
+    return font
 
 
 def _char_font(size: int) -> "pygame.font.Font":
