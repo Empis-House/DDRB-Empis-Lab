@@ -121,13 +121,14 @@ What `main.py` does:
 Supported agent names for `main.py`:
 
 - Heuristic agents: `random`, `right`, `right_jump`, `smart_heuristic`
-- Trainable agents: `tabular_q`, `torch_dqn`
+- Trainable agents: `tabular_q`, `torch_dqn`, `cnn_ddqn_dueling`
 
 Notes for trainable agents:
 
 - `tabular_q` uses the exposed Q-learning hyperparameters and works with feature-style observations.
 - `torch_dqn` is a PyTorch DDQN agent and is only registered when the PyTorch stack is installed successfully.
-- `torch_dqn` requires image observations; the runner automatically switches it to `rgb` mode when needed.
+- `cnn_ddqn_dueling` is the same DDQN agent with a dueling head (separate `V(s)` and `A(s,a)` streams). It accepts the same hyperparameters.
+- `torch_dqn` and `cnn_ddqn_dueling` require image observations; the runner automatically switches them to `rgb` mode when needed.
 - Existing checkpoint files are resumed automatically when passed through `--checkpoint-path` in `main.py` or `--save-agent` in `run_agent.py`.
 
 Useful options:
@@ -188,7 +189,7 @@ python -m mario_rl_env.benchmark compare \
   --report benchmark/classic_comparison.json
 ```
 
-The comparison command currently accepts pixel-based `torch_dqn` checkpoints
+The comparison command currently accepts pixel-based `torch_dqn` and `cnn_ddqn_dueling` checkpoints
 with the protocol's eight-action output layer. The evaluation JSON records
 training-environment labels, library versions, seeds, per-stage
 episodes, rewards, win/death rates, and progress. It also aggregates results
@@ -263,6 +264,7 @@ Trainable agents registered through `AGENT_MANAGER` in `mario_rl_env/ml_agents.p
 
 - `tabular_q`: tabular Q-learning with `alpha`, `gamma`, `epsilon`, `epsilon_decay`, and `min_epsilon`
 - `torch_dqn`: PyTorch DDQN with CNN-based pixel input, replay buffer, target network syncing, and checkpoint persistence for model weights plus exploration state
+- `cnn_ddqn_dueling`: `torch_dqn` with a dueling network head; checkpoints record which agent wrote them. The experiment lives in `cnn_ddqn_dueling_experiment_workflow.ipynb`
 
 Example training commands:
 
@@ -276,7 +278,7 @@ Checkpoint behavior:
 
 - `--save-agent FILE` writes the trained agent checkpoint.
 - If `FILE` already exists, training resumes from it.
-- For `torch_dqn`, the checkpoint restores network weights, exploration rate, current step, and initialization parameters.
+- For `torch_dqn` and `cnn_ddqn_dueling`, the checkpoint restores network weights, exploration rate, current step, and initialization parameters.
 
 Useful options:
 

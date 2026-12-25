@@ -22,6 +22,12 @@ FPS: int = 60
 MAX_STEPS_PER_EPISODE: int = 500000   # truncation limit
 HORIZONTAL_STUCK_STEPS: int = 1000    # stop after this many frames without new rightward progress
 
+# ── Agents ────────────────────────────────────────────────────────────────────
+# Registered agents that learn from rgb observations and share the Torch DQN pipeline
+# (train-classic, resume files, checkpoint comparison). Kept here so the CLIs can list
+# them without importing torch.
+PIXEL_DQN_AGENTS: Tuple[str, ...] = ("torch_dqn", "cnn_ddqn_dueling")
+
 # ── Physics ───────────────────────────────────────────────────────────────────
 _K: float = TILE_SIZE_F / 16.0
 

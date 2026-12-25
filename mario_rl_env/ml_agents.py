@@ -64,20 +64,20 @@ class RLAgent(abc.ABC):
             "frame_skip",
         )
         device = getattr(self, "device", None)
-        is_torch_dqn = type(self).__name__ == "TorchDQNAgent"
+        is_torch_dqn = isinstance(self, TorchDQNAgent)
         cuda_available = (
             torch.cuda.is_available()
             if TORCH_AVAILABLE and is_torch_dqn
             else False
         )
         return {
-            "is_trainable": isinstance(self, (TabularQAgent,)) or type(self).__name__ == "TorchDQNAgent",
+            "is_trainable": isinstance(self, (TabularQAgent, TorchDQNAgent)),
             "agent_family": (
-                "value_based_drl" if type(self).__name__ == "TorchDQNAgent"
+                "value_based_drl" if is_torch_dqn
                 else "tabular_rl" if hasattr(self, "q_table")
                 else "heuristic"
             ),
-            "framework_backend": "pytorch" if type(self).__name__ == "TorchDQNAgent" else "pure_python",
+            "framework_backend": "pytorch" if is_torch_dqn else "pure_python",
             "current_epsilon": getattr(self, "epsilon", getattr(self, "exploration_rate", None)),
             "hyperparameters": {
                 name: getattr(self, name) for name in hyperparameter_names
@@ -85,13 +85,13 @@ class RLAgent(abc.ABC):
             },
             "replay_buffer_size": len(self.memory) if hasattr(self, "memory") else None,
             "observation_contract": {
-                "obs_mode": "rgb" if type(self).__name__ == "TorchDQNAgent" else "features",
+                "obs_mode": "rgb" if is_torch_dqn else "features",
                 "shape": list(getattr(self, "state_dim", ())) or None,
             },
             "action_size": self.action_size,
             "network_architecture": (
-                {"name": "MarioNet", "state_dim": list(self.state_dim)}
-                if type(self).__name__ == "TorchDQNAgent" else None
+                {"name": type(self.net).__name__, "state_dim": list(self.state_dim)}
+                if is_torch_dqn else None
             ),
             "execution_device": str(device) if device is not None else None,
             "cuda_available": cuda_available,
@@ -384,6 +384,44 @@ class MarioNet(nn.Module):
         )
 
 
+class DuelingHead(nn.Module):
+    """Split shared features into V(s) and A(s, a), recombined as Q = V + A - mean(A).
+
+    Subtracting the mean advantage makes the split identifiable (Wang et al., 2016, eq. 9).
+    """
+
+    def __init__(self, in_features: int, output_dim: int, hidden: int = 512):
+        super().__init__()
+        self.value = nn.Sequential(
+            nn.Linear(in_features, hidden), nn.ReLU(), nn.Linear(hidden, 1)
+        )
+        self.advantage = nn.Sequential(
+            nn.Linear(in_features, hidden), nn.ReLU(), nn.Linear(hidden, output_dim)
+        )
+
+    def streams(self, features: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return V(s) with shape (batch, 1) and the mean-centred A(s, a)."""
+        advantage = self.advantage(features)
+        return self.value(features), advantage - advantage.mean(dim=1, keepdim=True)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        value, advantage = self.streams(features)
+        return value + advantage
+
+
+class DuelingMarioNet(MarioNet):
+    """MarioNet with the same convolutional trunk and a dueling head."""
+
+    def _build_cnn(self, c: int, output_dim: int) -> nn.Sequential:
+        # Everything up to and including Flatten; the head replaces the dense layers.
+        trunk = list(super()._build_cnn(c, output_dim))[:-3]
+        return nn.Sequential(*trunk, DuelingHead(3136, output_dim))
+
+    def value_and_advantage(self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """V(s) and mean-centred A(s, a) of the online network, for interpretability."""
+        return self.online[-1].streams(self.online[:-1](input))
+
+
 def _bilinear_source_indices(size: int, target: int = 84) -> np.ndarray:
     """Source indices that bilinear resizing (align_corners=False) can read."""
     centre = (np.arange(target) + 0.5) * (size / target) - 0.5
@@ -394,6 +432,10 @@ def _bilinear_source_indices(size: int, target: int = 84) -> np.ndarray:
 
 class TorchDQNAgent(RLAgent):
     """Double Deep Q-Network (DDQN) agent following mario_rl_tutorial.ipynb."""
+
+    # Registry name, stored in checkpoints so they are reloaded with the right class.
+    AGENT_NAME = "torch_dqn"
+    NETWORK_CLASS = MarioNet
 
     def __init__(
         self,
@@ -455,7 +497,7 @@ class TorchDQNAgent(RLAgent):
         self._resize_plans: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
         # Network
-        self.net = MarioNet(state_dim, action_size).float()
+        self.net = self.NETWORK_CLASS(state_dim, action_size).float()
         self.net = self.net.to(device=self.device)
 
         # Optimizer and loss
@@ -726,6 +768,7 @@ class TorchDQNAgent(RLAgent):
             os.makedirs(directory, exist_ok=True)
         
         checkpoint = {
+            "agent_name": self.AGENT_NAME,
             "model": self.net.state_dict(),
             "exploration_rate": self.exploration_rate,
             "curr_step": self.curr_step,
@@ -770,6 +813,12 @@ class TorchDQNAgent(RLAgent):
             raise FileNotFoundError(f"Checkpoint not found: {path}")
         
         checkpoint = torch.load(path, map_location="cpu")
+        # Checkpoints saved before agent_name existed are all torch_dqn.
+        saved_name = checkpoint.get("agent_name", "torch_dqn")
+        if saved_name != cls.AGENT_NAME:
+            raise ValueError(
+                f"Checkpoint {path} belongs to agent {saved_name!r}, not {cls.AGENT_NAME!r}"
+            )
         init_params = checkpoint.get("init_params", {})
         
         # Reconstruct agent with saved parameters
@@ -810,6 +859,26 @@ class TorchDQNAgent(RLAgent):
         self.curr_step = int(state["curr_step"])
         self.frame_stack_mode = str(state.get("frame_stack_mode", "stacked"))
         self.reset()
+
+
+class CNNDuelingDDQNAgent(TorchDQNAgent):
+    """Dueling Double DQN on stacked pixels.
+
+    Only the network differs from :class:`TorchDQNAgent`, which already uses the Double
+    DQN target, so comparing the two isolates the effect of the dueling head.
+    """
+
+    AGENT_NAME = "cnn_ddqn_dueling"
+    NETWORK_CLASS = DuelingMarioNet
+
+
+def load_pixel_dqn_checkpoint(path: str) -> TorchDQNAgent:
+    """Load a pixel DQN checkpoint with the agent class that wrote it."""
+    name = torch.load(path, map_location="cpu").get("agent_name", "torch_dqn")
+    for agent_class in (TorchDQNAgent, CNNDuelingDDQNAgent):
+        if agent_class.AGENT_NAME == name:
+            return agent_class.load(path)
+    raise ValueError(f"Checkpoint {path} belongs to unknown pixel DQN agent {name!r}")
 
 
 def capture_rng_state() -> Dict[str, Any]:
@@ -859,11 +928,15 @@ AGENT_MANAGER.register(
     lambda action_size, **kwargs: TabularQAgent(action_size, **kwargs),
 )
 
-# Register DDQN agent if PyTorch is available
+# Register DDQN agents if PyTorch is available
 if TORCH_AVAILABLE:
     AGENT_MANAGER.register(
         "torch_dqn",
         lambda action_size, **kwargs: TorchDQNAgent(action_size, **kwargs),
+    )
+    AGENT_MANAGER.register(
+        "cnn_ddqn_dueling",
+        lambda action_size, **kwargs: CNNDuelingDDQNAgent(action_size, **kwargs),
     )
 
 

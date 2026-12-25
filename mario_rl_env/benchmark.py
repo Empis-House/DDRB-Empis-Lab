@@ -21,6 +21,7 @@ from .benchmark_protocol import (
     make_classic_env,
     protocol_metadata,
 )
+from .constants import PIXEL_DQN_AGENTS
 
 DEFAULT_STAGES = ("1-1", "1-2", "2-1", "4-2")
 
@@ -46,13 +47,13 @@ def _load_dqn_checkpoint(path: str):
             def reset(self):
                 return None
         return RandomFloorAgent()
-    from .ml_agents import TORCH_AVAILABLE, TorchDQNAgent
+    from .ml_agents import TORCH_AVAILABLE, load_pixel_dqn_checkpoint
 
     if not TORCH_AVAILABLE:
         raise RuntimeError("Checkpoint benchmarking requires torch, torchvision, tensordict, and torchrl")
     if not Path(path).is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {path}")
-    agent = TorchDQNAgent.load(path)
+    agent = load_pixel_dqn_checkpoint(path)
     if agent.action_size != len(ACTION_MEANINGS):
         raise ValueError(
             f"Checkpoint has {agent.action_size} actions; benchmark protocol requires "
@@ -460,8 +461,12 @@ def _read_resume_state(path: Path) -> dict:
 
 
 def _check_resume_config(saved: dict, current: dict, path: Path) -> None:
-    """Refuse to resume into a run whose stages, seed, level batch or hyperparameters changed."""
+    """Refuse to resume into a run whose agent, stages, seed, level batch or hyperparameters changed."""
     differences = []
+    # Resume files written before the agent was recorded are all torch_dqn.
+    saved_agent = saved.get("agent", "torch_dqn")
+    if saved_agent != current["agent"]:
+        differences.append(f"agent: saved {saved_agent!r}, requested {current['agent']!r}")
     for key in ("stages", "seed", "episodes_per_level_batch"):
         if saved.get(key) != current.get(key):
             differences.append(f"{key}: saved {saved.get(key)!r}, requested {current.get(key)!r}")
@@ -498,8 +503,10 @@ def _episode_row(record: dict, episode_offset: int) -> dict:
 
 
 def _train_classic(args: argparse.Namespace) -> None:
-    if args.agent != "torch_dqn":
-        raise ValueError("Classic benchmark training currently supports --agent torch_dqn only")
+    if args.agent not in PIXEL_DQN_AGENTS:
+        raise ValueError(
+            f"Classic benchmark training supports --agent {', '.join(PIXEL_DQN_AGENTS)} only"
+        )
     if not args.stages or args.episodes <= 0 or args.episodes_per_level_batch <= 0:
         raise ValueError("Stages, episodes, and episodes per level batch must be positive")
     if (
@@ -525,7 +532,7 @@ def _train_classic(args: argparse.Namespace) -> None:
 
     if not TORCH_AVAILABLE:
         raise RuntimeError(
-            "Training torch_dqn requires torch, torchvision, tensordict, and torchrl"
+            f"Training {args.agent} requires torch, torchvision, tensordict, and torchrl"
         )
 
     dqn_hyperparameters = {
@@ -549,6 +556,7 @@ def _train_classic(args: argparse.Namespace) -> None:
     dqn_agent_kwargs["batch_size"] = dqn_hyperparameters["replay_batch_size"]
     protocol = protocol_metadata(args.frame_skip)
     run_config = {
+        "agent": args.agent,
         "stages": list(args.stages),
         "seed": args.seed,
         "episodes_per_level_batch": args.episodes_per_level_batch,
@@ -707,6 +715,7 @@ def _train_classic(args: argparse.Namespace) -> None:
         "schema_version": 1,
         "kind": "classic_level_training",
         "run_id": run_id,
+        "agent": args.agent,
         "training_environment": "local_mario_engine",
         "stages": list(args.stages),
         "episodes": args.episodes,
@@ -758,7 +767,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "train-classic",
         help="Train a fresh DQN on rotating fixed-domain stages (legacy command name)",
     )
-    train.add_argument("--agent", default="torch_dqn", choices=["torch_dqn"])
+    train.add_argument("--agent", default="torch_dqn", choices=list(PIXEL_DQN_AGENTS))
     train.add_argument("--stages", nargs="+", default=list(DEFAULT_STAGES))
     train.add_argument("--episodes", type=int, default=500)
     train.add_argument(

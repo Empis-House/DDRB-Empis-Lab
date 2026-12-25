@@ -24,7 +24,7 @@ python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.t
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent torch_dqn --episodes 100 --obs rgb --save-agent checkpoints\dqn-fixed.pt --history-file history\dqn-fixed.json --save-csv history\dqn-fixed.csv --save-replay history\dqn-fixed-replay.json
 ```
 
-Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `tabular_q` supports `features` and `tiles`; `torch_dqn` expects `rgb`.
+Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `tabular_q` supports `features` and `tiles`; `torch_dqn` and `cnn_ddqn_dueling` expect `rgb`.
 
 ## 3. Stage 1 Fixed-Domain Baseline
 

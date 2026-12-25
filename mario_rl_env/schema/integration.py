@@ -8,6 +8,7 @@ import uuid
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
+from ..constants import PIXEL_DQN_AGENTS
 from .models import (
     EnvPerformance, EnvironmentSpec, ExecutionContext, ExperimentRun, InlinePlayerState,
     Level, LevelOrigin, Performance, PosterioriDDRBDelta, PosterioriOutcome,
@@ -63,10 +64,10 @@ def make_player_snapshot(
     metadata = agent.get_snapshot_metadata() if hasattr(agent, "get_snapshot_metadata") else {}
     family = metadata.get("agent_family")
     if family is None:
-        family = "value_based_drl" if agent_name == "torch_dqn" else (
+        family = "value_based_drl" if agent_name in PIXEL_DQN_AGENTS else (
             "tabular_rl" if agent_name == "tabular_q" else "heuristic"
         )
-    trainable = bool(metadata.get("is_trainable", agent_name in {"tabular_q", "torch_dqn"}))
+    trainable = bool(metadata.get("is_trainable", agent_name in {"tabular_q", *PIXEL_DQN_AGENTS}))
     return RLPlayerSnapshot(
         player_snapshot_id=str(uuid.uuid4()),
         agent_id=agent_id,
@@ -75,7 +76,7 @@ def make_player_snapshot(
         agent_family=family,
         is_trainable=trainable,
         framework_backend=metadata.get(
-            "framework_backend", "pytorch" if agent_name == "torch_dqn" else "pure_python"
+            "framework_backend", "pytorch" if agent_name in PIXEL_DQN_AGENTS else "pure_python"
         ),
         observation_contract=metadata.get("observation_contract", {"obs_mode": "features"}),
         action_space=metadata.get("action_space", {"num_actions": getattr(agent, "action_size", 8)}),

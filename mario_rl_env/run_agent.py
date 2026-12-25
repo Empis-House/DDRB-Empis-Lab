@@ -32,6 +32,7 @@ from typing import Callable, Optional, Union
 
 import gymnasium as gym
 from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig
+from mario_rl_env.constants import PIXEL_DQN_AGENTS
 from mario_rl_env.ml_agents import AGENT_MANAGER, RLAgent, run_training_loop
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -353,10 +354,10 @@ def run(
     if env is None and map_path is None:
         raise ValueError("Either map_path or env must be provided.")
 
-    if agent_name == "torch_dqn" and obs_mode != "rgb":
+    if agent_name in PIXEL_DQN_AGENTS and obs_mode != "rgb":
         if verbose:
             print(
-                f"[Agent] torch_dqn requires pixel observations. "
+                f"[Agent] {agent_name} requires pixel observations. "
                 f"Overriding obs_mode '{obs_mode}' -> 'rgb'."
             )
         obs_mode = "rgb"
