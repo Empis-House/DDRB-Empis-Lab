@@ -20,11 +20,11 @@ The smoke run uses temporary files and headless mocks where display or ROM APIs 
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent random --episodes 10 --obs features --save-csv history\random.csv --save-replay history\random-replay.json
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent right_jump --episodes 10 --obs features
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent smart_heuristic --episodes 10 --obs features
-python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent tabular_q --episodes 100 --obs tiles --save-agent checkpoints\tabular-q.pt --history-file history\tabular-q.json --save-csv history\tabular-q.csv
+python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent tabular_q --episodes 100 --obs features_layers --save-agent checkpoints\tabular-q.pt --history-file history\tabular-q.json --save-csv history\tabular-q.csv
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent torch_dqn --episodes 100 --obs rgb --save-agent checkpoints\dqn-fixed.pt --history-file history\dqn-fixed.json --save-csv history\dqn-fixed.csv --save-replay history\dqn-fixed-replay.json
 ```
 
-Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `tabular_q` supports `features` and `tiles`; `torch_dqn` and `cnn_ddqn_dueling` expect `rgb`; `linear_sarsa_fa` expects `features_layers`.
+Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `torch_dqn` and `cnn_ddqn_dueling` expect `rgb`; `linear_sarsa_fa` and `tabular_q` expect `features_layers`.
 
 ## 3. Stage 1 Fixed-Domain Baseline
 
@@ -32,6 +32,7 @@ Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoin
 python -m mario_rl_env.benchmark train-classic --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 1 --checkpoint checkpoints\classic-seed1.pt --report benchmark\classic-seed1.json
 python -m mario_rl_env.benchmark train-classic --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 2 --checkpoint checkpoints\classic-seed2.pt --report benchmark\classic-seed2.json
 python -m mario_rl_env.benchmark train-classic --agent linear_sarsa_fa --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 1 --checkpoint checkpoints\classic-sarsa-seed1.pt --report benchmark\classic-sarsa-seed1.json
+python -m mario_rl_env.benchmark train-classic --agent tabular_q --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 1 --checkpoint checkpoints\classic-tabular-seed1.pt --report benchmark\classic-tabular-seed1.json
 python -m mario_rl_env.benchmark compare --model random=random --training-env classic-seed1=local_mario_engine --stages 1-1 1-2 2-1 4-2 --episodes 5 --seed 100 --report benchmark\classic-comparison.json
 ```
 
@@ -63,8 +64,8 @@ Expected output: level tiles from `pool_manager`, performance predictions, world
 ## 5. Partitioned and Resumable Training
 
 ```bash
-python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent tabular_q --mode training --case-id partitioned --episodes 500 --obs features --epsilon 0.4 --save-agent checkpoints\tabular-partition.pt --history-file history\tabular-partition-1.json
-python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent tabular_q --mode training --case-id partitioned --episodes 500 --obs features --save-agent checkpoints\tabular-partition.pt --history-file history\tabular-partition-2.json
+python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent tabular_q --mode training --case-id partitioned --episodes 500 --obs features_layers --epsilon 0.4 --save-agent checkpoints\tabular-partition.pt --history-file history\tabular-partition-1.json
+python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent tabular_q --mode training --case-id partitioned --episodes 500 --obs features_layers --save-agent checkpoints\tabular-partition.pt --history-file history\tabular-partition-2.json
 ```
 
 `--save-agent` loads an existing checkpoint and saves a new completion checkpoint. The structured store records periodic 500-episode snapshots and 1,000-episode checkpoint snapshots. A cycle ending between boundaries writes a lightweight cycle-end save point.

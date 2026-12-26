@@ -125,7 +125,7 @@ Supported agent names for `main.py`:
 
 Notes for trainable agents:
 
-- `tabular_q` uses the exposed Q-learning hyperparameters and works with feature-style observations.
+- `tabular_q` uses the exposed Q-learning hyperparameters. It requires `features_layers` observations, which it reduces to a compact discrete state; the runner switches to them automatically.
 - `torch_dqn` is a PyTorch DDQN agent and is only registered when the PyTorch stack is installed successfully.
 - `cnn_ddqn_dueling` is the same DDQN agent with a dueling head (separate `V(s)` and `A(s,a)` streams). It accepts the same hyperparameters.
 - `linear_sarsa_fa` is on-policy SARSA(λ) with one readable weight per named feature and action. It runs on the CPU and requires `features_layers` observations; the runner switches to them automatically.
@@ -190,7 +190,7 @@ python -m mario_rl_env.benchmark compare \
   --report benchmark/classic_comparison.json
 ```
 
-The comparison command accepts `torch_dqn`, `cnn_ddqn_dueling` and `linear_sarsa_fa` checkpoints
+The comparison command accepts `torch_dqn`, `cnn_ddqn_dueling`, `linear_sarsa_fa` and `tabular_q` checkpoints
 (each evaluated on the observations it was trained with) with the protocol's eight-action output layer. The evaluation JSON records
 training-environment labels, library versions, seeds, per-stage
 episodes, rewards, win/death rates, and progress. It also aggregates results
@@ -263,15 +263,17 @@ Built-in heuristic agents include:
 
 Trainable agents registered through `AGENT_MANAGER` in `mario_rl_env/ml_agents.py`:
 
-- `tabular_q`: tabular Q-learning with `alpha`, `gamma`, `epsilon`, `epsilon_decay`, and `min_epsilon`
+- `tabular_q`: tabular Q-learning with `alpha`, `gamma`, `epsilon`, `epsilon_decay`, and `min_epsilon`, over the compact state of `mario_rl_env/tabular_features.py`. `run_agent` decays epsilon once per episode; `train-classic` uses `--learning-rate` and `--exploration-*`, decayed once per decision as for the other agents. `TabularQAgent.load(path).top_states()` lists its most visited states. The experiment lives in `tabular_q_experiment_workflow.ipynb`
 - `linear_sarsa_fa`: true online SARSA(λ) over the binary features of `mario_rl_env/linear_features.py`. `run_agent` uses its default hyperparameters; set them with `train-classic` (`--learning-rate`, `--trace-decay`, `--exploration-*`). `LinearSarsaAgent.load(path).top_weights(action)` lists its strongest weights by name. The experiment lives in `linear_sarsa_fa_experiment_workflow.ipynb`
 - `torch_dqn`: PyTorch DDQN with CNN-based pixel input, replay buffer, target network syncing, and checkpoint persistence for model weights plus exploration state
 - `cnn_ddqn_dueling`: `torch_dqn` with a dueling network head; checkpoints record which agent wrote them. The experiment lives in `cnn_ddqn_dueling_experiment_workflow.ipynb`
 
+The four `*_experiment_workflow.ipynb` notebooks share `mario_rl_env/experiments.py`. Edit the episode budget, seed, parallelism, hyperparameters and email reports there; each notebook only sets its agent, its range of combinations, whether to train and, optionally, `episodes_per_set`. Email credentials are read from the environment (`SMTP_USER`, `SMTP_PASSWORD`; `EMAIL_ENABLED=false` turns the reports off).
+
 Example training commands:
 
 ```bash
-python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent tabular_q --episodes 200 --history-file history/tabular_q_history.json --save-agent checkpoints/tabular_q.pkl
+python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent tabular_q --episodes 200 --history-file history/tabular_q_history.json --save-agent checkpoints/tabular_q.pt
 
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent torch_dqn --episodes 200 --obs rgb --history-file history/agent_performance_history.json --save-agent checkpoints/performance_transformer.pt
 ```
@@ -280,7 +282,7 @@ Checkpoint behavior:
 
 - `--save-agent FILE` writes the trained agent checkpoint.
 - If `FILE` already exists, training resumes from it.
-- For `torch_dqn` and `cnn_ddqn_dueling`, the checkpoint restores network weights, exploration rate, current step, and initialization parameters. `linear_sarsa_fa` restores the same with its feature weights, and refuses weights trained on a different feature set.
+- For `torch_dqn` and `cnn_ddqn_dueling`, the checkpoint restores network weights, exploration rate, current step, and initialization parameters. `linear_sarsa_fa` restores the same with its feature weights, and refuses weights trained on a different feature set. `tabular_q` restores its Q-table and visit counts, and refuses tables built on a different state encoding, including pickle checkpoints from earlier versions.
 
 Useful options:
 
