@@ -16,9 +16,14 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import gymnasium as gym
 import numpy as np
 
+from mario_rl_env import linear_features
 from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig
+from mario_rl_env.benchmark_protocol import ACTION_MEANINGS
 
 StateKey = Tuple[int, ...]
+_JUMP_ACTIONS = frozenset(
+    index for index, meaning in enumerate(ACTION_MEANINGS) if "JUMP" in meaning
+)
 
 
 class RLAgent(abc.ABC):
@@ -61,7 +66,7 @@ class RLAgent(abc.ABC):
             "alpha", "gamma", "epsilon", "epsilon_decay", "min_epsilon", "learning_rate",
             "exploration_rate", "exploration_decay", "exploration_min",
             "batch_size", "memory_size", "burnin", "learn_every", "sync_every", "save_every",
-            "frame_skip",
+            "frame_skip", "trace_decay",
         )
         device = getattr(self, "device", None)
         is_torch_dqn = isinstance(self, TorchDQNAgent)
@@ -872,13 +877,250 @@ class CNNDuelingDDQNAgent(TorchDQNAgent):
     NETWORK_CLASS = DuelingMarioNet
 
 
-def load_pixel_dqn_checkpoint(path: str) -> TorchDQNAgent:
-    """Load a pixel DQN checkpoint with the agent class that wrote it."""
+class LinearSarsaAgent(RLAgent):
+    """On-policy linear control: true online SARSA(lambda) over named binary features.
+
+    ``Q(s, a)`` is the sum of the weights ``w[a, i]`` of the features ``i`` active in ``s`` (see
+    ``linear_features``), so every weight can be read directly. Unlike the DQN agents there is
+    no replay buffer, target network or max operator: each transition is learned once, in order,
+    towards the value of the action the epsilon-greedy policy actually takes next.
+
+    The update is true online SARSA(lambda) with dutch traces (van Seijen & Sutton, 2014).
+    ``learning_rate`` is divided by the number of active features, so it is the fraction of the
+    error corrected for the current state whatever the number of tiles in view.
+    """
+
+    AGENT_NAME = "linear_sarsa_fa"
+    OBS_MODE = "features_layers"
+
+    def __init__(
+        self,
+        action_size: int,
+        learning_rate: float = 0.05,
+        gamma: float = 0.99,
+        trace_decay: float = 0.9,
+        exploration_rate: float = 1.0,
+        exploration_decay: float = 0.99999975,
+        exploration_min: float = 0.1,
+        frame_skip: int = 1,
+    ) -> None:
+        super().__init__(action_size=int(action_size))
+        if self.action_size != len(ACTION_MEANINGS):
+            raise ValueError(
+                f"linear_sarsa_fa supports the {len(ACTION_MEANINGS)} protocol actions, "
+                f"got action_size={action_size}"
+            )
+        if not 0 < learning_rate <= 1:
+            raise ValueError("learning_rate must be in (0, 1]")
+        if not 0 <= trace_decay <= 1:
+            raise ValueError("trace_decay must be in [0, 1]")
+        if int(frame_skip) < 1:
+            raise ValueError("frame_skip must be a positive integer")
+        self.learning_rate = float(learning_rate)
+        self.gamma = float(gamma)
+        self.trace_decay = float(trace_decay)
+        self.exploration_rate = float(exploration_rate)
+        self.exploration_decay = float(exploration_decay)
+        self.exploration_min = float(exploration_min)
+        # As in TorchDQNAgent: applied by the environment wrapper, stored for evaluation.
+        self.frame_skip = int(frame_skip)
+        # curr_step counts decisions (act() calls), not engine frames.
+        self.curr_step = 0
+        self.weights = np.zeros((self.action_size, linear_features.N_FEATURES), dtype=np.float64)
+        self._traces = np.zeros_like(self.weights)
+        self.reset()
+
+    def reset(self) -> None:
+        """Start a new episode: no trace, pending action or held jump crosses episodes."""
+        self._traces.fill(0.0)
+        self._q_old = 0.0
+        self._jump_held = False
+        self._active: Optional[np.ndarray] = None
+        # (next_obs, its active features, next action) chosen by observe() for the next act()
+        self._pending: Optional[Tuple[np.ndarray, np.ndarray, int]] = None
+
+    def q_values(self, active: np.ndarray) -> np.ndarray:
+        """Q(s, .) for a state given by its active feature indices."""
+        return self.weights[:, active].sum(axis=1)
+
+    def _select_action(self, active: np.ndarray) -> int:
+        """Epsilon-greedy with random tie-breaking (all Q-values start equal)."""
+        if np.random.rand() < self.exploration_rate:
+            action = int(np.random.randint(self.action_size))
+        else:
+            q = self.q_values(active)
+            best = np.flatnonzero(q == q.max())
+            action = int(best[0] if best.size == 1 else np.random.choice(best))
+        self.exploration_rate = max(
+            self.exploration_min, self.exploration_rate * self.exploration_decay
+        )
+        return action
+
+    def act(self, obs: np.ndarray) -> int:
+        pending, self._pending = self._pending, None
+        if pending is not None and (pending[0] is obs or np.array_equal(pending[0], obs)):
+            # SARSA already committed to this action when it used it in the last update.
+            _, self._active, action = pending
+        else:
+            if pending is not None:  # the sequence was broken: do not credit earlier states
+                self._traces.fill(0.0)
+                self._q_old = 0.0
+            self._active = linear_features.active_features(obs, self._jump_held)
+            action = self._select_action(self._active)
+        self._jump_held = action in _JUMP_ACTIONS
+        self.curr_step += 1
+        return action
+
+    def observe(
+        self,
+        obs: np.ndarray,
+        action: int,
+        reward: float,
+        next_obs: np.ndarray,
+        done: bool,
+    ) -> None:
+        """Choose the next action and update the weights from (s, a, r, s', a')."""
+        if self._active is None:
+            raise RuntimeError("LinearSarsaAgent.observe() must follow act() on the same state")
+        active, self._active = self._active, None
+        action = int(action)
+        self._jump_held = action in _JUMP_ACTIONS
+
+        q = float(self.weights[action, active].sum())
+        q_next = 0.0
+        if not done:
+            next_active = linear_features.active_features(next_obs, self._jump_held)
+            next_action = self._select_action(next_active)
+            q_next = float(self.weights[next_action, next_active].sum())
+            self._pending = (next_obs, next_active, next_action)
+
+        alpha = self.learning_rate / active.size
+        delta = float(reward) + self.gamma * q_next - q
+        if not np.isfinite(delta):
+            raise FloatingPointError("linear_sarsa_fa diverged: lower learning_rate")
+        traces = self._traces
+        decay = self.gamma * self.trace_decay
+        trace_dot_x = float(traces[action, active].sum())
+        traces *= decay
+        traces[action, active] += alpha * (1.0 - decay * trace_dot_x)
+        self.weights += (delta + q - self._q_old) * traces
+        self.weights[action, active] -= alpha * (q - self._q_old)
+        self._q_old = q_next
+        if done:
+            traces.fill(0.0)
+
+    def top_weights(self, action: int, n: int = 10) -> List[Tuple[str, float]]:
+        """The ``n`` largest-magnitude weights of an action as (feature name, weight)."""
+        row = self.weights[action]
+        order = np.argsort(-np.abs(row), kind="stable")[:n]
+        return [(linear_features.feature_name(i), float(row[i])) for i in order]
+
+    def get_snapshot_metadata(self) -> Dict[str, Any]:
+        metadata = super().get_snapshot_metadata()
+        metadata.update({
+            "is_trainable": True,
+            "agent_family": "linear_rl",
+            "framework_backend": "numpy",
+            "observation_contract": {
+                "obs_mode": self.OBS_MODE,
+                "shape": [linear_features.OBS_SIZE],
+                "preprocessing": linear_features.FEATURE_SET,
+            },
+            "action_space": {"num_actions": self.action_size, "frame_skip": self.frame_skip},
+            "function_approximation": {
+                "algorithm": "true_online_sarsa_lambda",
+                "feature_set": linear_features.FEATURE_SET,
+                "feature_groups": dict(linear_features.FEATURE_GROUPS),
+                "contexts": list(linear_features.CONTEXTS),
+                "num_features": linear_features.N_FEATURES,
+                "num_weights": int(self.weights.size),
+                "nonzero_weights": int(np.count_nonzero(self.weights)),
+                "weight_l2_norm": float(np.linalg.norm(self.weights)),
+            },
+            "execution_device": "cpu",
+        })
+        return metadata
+
+    def save(self, path: str) -> None:
+        """Save weights, exploration state and constructor parameters."""
+        if not path:
+            return
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        checkpoint = {
+            "agent_name": self.AGENT_NAME,
+            "feature_set": linear_features.FEATURE_SET,
+            "weights": torch.from_numpy(self.weights.copy()),
+            "exploration_rate": self.exploration_rate,
+            "curr_step": self.curr_step,
+            "ddrb_episodes_completed": getattr(self, "_ddrb_episodes_completed", 0),
+            "init_params": {
+                "action_size": self.action_size,
+                "learning_rate": self.learning_rate,
+                "gamma": self.gamma,
+                "trace_decay": self.trace_decay,
+                "exploration_decay": self.exploration_decay,
+                "exploration_min": self.exploration_min,
+                "frame_skip": self.frame_skip,
+            },
+        }
+        tmp_path = f"{path}.tmp"
+        try:
+            torch.save(checkpoint, tmp_path)
+            os.replace(tmp_path, path)
+        except BaseException:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
+        print(f"[Agent] Saved linear SARSA checkpoint to {path} at step {self.curr_step}")
+
+    @classmethod
+    def load(cls, path: str) -> "LinearSarsaAgent":
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+        checkpoint = torch.load(path, map_location="cpu")
+        saved_name = checkpoint.get("agent_name", "torch_dqn")
+        if saved_name != cls.AGENT_NAME:
+            raise ValueError(
+                f"Checkpoint {path} belongs to agent {saved_name!r}, not {cls.AGENT_NAME!r}"
+            )
+        agent = cls(**checkpoint["init_params"])
+        agent.load_training_state(checkpoint)
+        agent._ddrb_episodes_completed = int(checkpoint.get("ddrb_episodes_completed", 0))
+        print(f"[Agent] Loaded linear SARSA checkpoint from {path} (step {agent.curr_step})")
+        return agent
+
+    def training_state(self) -> Dict[str, Any]:
+        """Everything needed to continue training from an episode boundary."""
+        return {
+            "feature_set": linear_features.FEATURE_SET,
+            "weights": torch.from_numpy(self.weights.copy()),
+            "exploration_rate": self.exploration_rate,
+            "curr_step": self.curr_step,
+        }
+
+    def load_training_state(self, state: Dict[str, Any]) -> None:
+        if state["feature_set"] != linear_features.FEATURE_SET:
+            raise ValueError(
+                f"Weights were trained on feature set {state['feature_set']!r}; "
+                f"this code computes {linear_features.FEATURE_SET!r}"
+            )
+        weights = state["weights"].numpy()
+        if weights.shape != self.weights.shape:
+            raise ValueError(f"Expected weights {self.weights.shape}, got {weights.shape}")
+        self.weights = weights.astype(np.float64, copy=True)
+        self.exploration_rate = float(state["exploration_rate"])
+        self.curr_step = int(state["curr_step"])
+        self.reset()
+
+
+def load_benchmark_checkpoint(path: str) -> Union[TorchDQNAgent, LinearSarsaAgent]:
+    """Load a train-classic checkpoint with the agent class that wrote it."""
     name = torch.load(path, map_location="cpu").get("agent_name", "torch_dqn")
-    for agent_class in (TorchDQNAgent, CNNDuelingDDQNAgent):
+    for agent_class in (TorchDQNAgent, CNNDuelingDDQNAgent, LinearSarsaAgent):
         if agent_class.AGENT_NAME == name:
             return agent_class.load(path)
-    raise ValueError(f"Checkpoint {path} belongs to unknown pixel DQN agent {name!r}")
+    raise ValueError(f"Checkpoint {path} belongs to unknown agent {name!r}")
 
 
 def capture_rng_state() -> Dict[str, Any]:
@@ -937,6 +1179,11 @@ if TORCH_AVAILABLE:
     AGENT_MANAGER.register(
         "cnn_ddqn_dueling",
         lambda action_size, **kwargs: CNNDuelingDDQNAgent(action_size, **kwargs),
+    )
+    # NumPy only, but its checkpoints use the torch format of the shared pipeline.
+    AGENT_MANAGER.register(
+        "linear_sarsa_fa",
+        lambda action_size, **kwargs: LinearSarsaAgent(action_size, **kwargs),
     )
 
 

@@ -21,7 +21,12 @@ from .benchmark_protocol import (
     make_classic_env,
     protocol_metadata,
 )
-from .constants import PIXEL_DQN_AGENTS
+from .constants import BENCHMARK_AGENTS, LINEAR_FA_AGENTS, REQUIRED_OBS_MODE
+
+# Used when --learning-rate is not given: Adam step size for the DQN agents, fraction of the
+# error corrected per step for the linear one.
+DEFAULT_LEARNING_RATE = {"linear_sarsa_fa": 0.05}
+DQN_LEARNING_RATE = 0.00025
 
 DEFAULT_STAGES = ("1-1", "1-2", "2-1", "4-2")
 
@@ -39,6 +44,7 @@ def _pairs(values: Iterable[str], argument: str) -> Dict[str, str]:
 
 
 def _load_dqn_checkpoint(path: str):
+    """Greedy agent from any train-classic checkpoint (the name predates linear_sarsa_fa)."""
     if str(path).strip().lower() in {"random", "random-floor", "random_floor"}:
         class RandomFloorAgent:
             def act(self, _observation):
@@ -47,13 +53,13 @@ def _load_dqn_checkpoint(path: str):
             def reset(self):
                 return None
         return RandomFloorAgent()
-    from .ml_agents import TORCH_AVAILABLE, load_pixel_dqn_checkpoint
+    from .ml_agents import TORCH_AVAILABLE, load_benchmark_checkpoint
 
     if not TORCH_AVAILABLE:
         raise RuntimeError("Checkpoint benchmarking requires torch, torchvision, tensordict, and torchrl")
     if not Path(path).is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {path}")
-    agent = load_pixel_dqn_checkpoint(path)
+    agent = load_benchmark_checkpoint(path)
     if agent.action_size != len(ACTION_MEANINGS):
         raise ValueError(
             f"Checkpoint has {agent.action_size} actions; benchmark protocol requires "
@@ -126,6 +132,10 @@ def _evaluate_checkpoint(
     # Evaluate with the frame skip the checkpoint was trained with.
     frame_skip = int(getattr(agent, "frame_skip", 1))
     env_kwargs = {"frame_skip": frame_skip} if frame_skip != 1 else {}
+    # ... and with the observations it was trained on (rgb unless the agent says otherwise).
+    obs_mode = getattr(agent, "OBS_MODE", "rgb")
+    if obs_mode != "rgb":
+        env_kwargs["obs_mode"] = obs_mode
     run_id = f"evaluation-{agent_name}-{uuid.uuid4()}"
     evaluation_stage = (
         "stage_1_classic_baseline"
@@ -235,7 +245,6 @@ def _evaluate_checkpoint(
             level,
             render_mode="human" if render else None,
             seed=seed + level_index * episodes,
-            obs_mode="rgb",
             **env_kwargs,
         )
         level_records = []
@@ -373,7 +382,9 @@ def compare_checkpoints(
             "Each checkpoint is evaluated with the frame_skip it was trained with (recorded per model); "
             "episode limits, stuck detection and progress are counted in engine frames either way.",
             "'steps' counts agent decisions; 'engine_frames' counts engine frames.",
-            "This comparison supports pixel-based DQN checkpoints with the shared eight-action output layer.",
+            "This comparison supports train-classic agents ("
+            + ", ".join(BENCHMARK_AGENTS)
+            + ") with the shared eight actions; each one receives its own observation mode.",
         ],
     }
     try:
@@ -460,6 +471,11 @@ def _read_resume_state(path: Path) -> dict:
     return state
 
 
+def _hyperparameters_key(agent_name: str) -> str:
+    """Name of the hyperparameter block in reports, resume files and the registry."""
+    return "sarsa_hyperparameters" if agent_name in LINEAR_FA_AGENTS else "dqn_hyperparameters"
+
+
 def _check_resume_config(saved: dict, current: dict, path: Path) -> None:
     """Refuse to resume into a run whose agent, stages, seed, level batch or hyperparameters changed."""
     differences = []
@@ -470,12 +486,13 @@ def _check_resume_config(saved: dict, current: dict, path: Path) -> None:
     for key in ("stages", "seed", "episodes_per_level_batch"):
         if saved.get(key) != current.get(key):
             differences.append(f"{key}: saved {saved.get(key)!r}, requested {current.get(key)!r}")
-    saved_hp = saved.get("dqn_hyperparameters", {})
-    current_hp = current["dqn_hyperparameters"]
+    hp_key = _hyperparameters_key(current["agent"])
+    saved_hp = saved.get(hp_key, {})
+    current_hp = current[hp_key]
     for key in sorted(set(saved_hp) | set(current_hp)):
         if saved_hp.get(key) != current_hp.get(key):
             differences.append(
-                f"dqn_hyperparameters.{key}: saved {saved_hp.get(key)!r}, "
+                f"{hp_key}.{key}: saved {saved_hp.get(key)!r}, "
                 f"requested {current_hp.get(key)!r}"
             )
     if differences:
@@ -503,24 +520,37 @@ def _episode_row(record: dict, episode_offset: int) -> dict:
 
 
 def _train_classic(args: argparse.Namespace) -> None:
-    if args.agent not in PIXEL_DQN_AGENTS:
+    if args.agent not in BENCHMARK_AGENTS:
         raise ValueError(
-            f"Classic benchmark training supports --agent {', '.join(PIXEL_DQN_AGENTS)} only"
+            f"Classic benchmark training supports --agent {', '.join(BENCHMARK_AGENTS)} only"
         )
     if not args.stages or args.episodes <= 0 or args.episodes_per_level_batch <= 0:
         raise ValueError("Stages, episodes, and episodes per level batch must be positive")
+    is_linear = args.agent in LINEAR_FA_AGENTS
+    learning_rate = (
+        DEFAULT_LEARNING_RATE.get(args.agent, DQN_LEARNING_RATE)
+        if args.learning_rate is None else args.learning_rate
+    )
     if (
-        args.learning_rate <= 0
+        learning_rate <= 0
         or not 0 <= args.gamma <= 1
         or not 0 <= args.exploration_rate <= 1
         or not 0 < args.exploration_decay <= 1
         or not 0 <= args.exploration_min <= 1
-        or args.replay_batch_size <= 0
+        or args.frame_skip < 1
+    ):
+        raise ValueError(f"Invalid {args.agent} hyperparameters")
+    if is_linear:
+        if learning_rate > 1 or not 0 <= args.trace_decay <= 1:
+            raise ValueError(
+                "linear_sarsa_fa needs --learning-rate in (0, 1] and --trace-decay in [0, 1]"
+            )
+    elif (
+        args.replay_batch_size <= 0
         or args.memory_size < args.replay_batch_size
         or args.burnin < 0
         or args.learn_every <= 0
         or args.sync_every <= 0
-        or args.frame_skip < 1
     ):
         raise ValueError("Invalid Torch DQN hyperparameters")
     if args.checkpoint_every < 0:
@@ -535,32 +565,38 @@ def _train_classic(args: argparse.Namespace) -> None:
             f"Training {args.agent} requires torch, torchvision, tensordict, and torchrl"
         )
 
-    dqn_hyperparameters = {
-        "learning_rate": args.learning_rate,
+    hyperparameters = {
+        "learning_rate": learning_rate,
         "gamma": args.gamma,
         "exploration_rate": args.exploration_rate,
         "exploration_decay": args.exploration_decay,
         "exploration_min": args.exploration_min,
-        "replay_batch_size": args.replay_batch_size,
-        "memory_size": args.memory_size,
-        "burnin": args.burnin,
-        "learn_every": args.learn_every,
-        "sync_every": args.sync_every,
         "frame_skip": args.frame_skip,
     }
-    dqn_agent_kwargs = {
-        key: value
-        for key, value in dqn_hyperparameters.items()
-        if key != "replay_batch_size"
-    }
-    dqn_agent_kwargs["batch_size"] = dqn_hyperparameters["replay_batch_size"]
+    if is_linear:
+        hyperparameters["trace_decay"] = args.trace_decay
+        agent_kwargs = dict(hyperparameters)
+    else:
+        hyperparameters.update({
+            "replay_batch_size": args.replay_batch_size,
+            "memory_size": args.memory_size,
+            "burnin": args.burnin,
+            "learn_every": args.learn_every,
+            "sync_every": args.sync_every,
+        })
+        agent_kwargs = dict(hyperparameters)
+        agent_kwargs["batch_size"] = agent_kwargs.pop("replay_batch_size")
+    hp_key = _hyperparameters_key(args.agent)
+    # Only passed when it is not the environment's default.
+    obs_mode = REQUIRED_OBS_MODE[args.agent]
+    obs_kwargs = {} if obs_mode == "rgb" else {"obs_mode": obs_mode}
     protocol = protocol_metadata(args.frame_skip)
     run_config = {
         "agent": args.agent,
         "stages": list(args.stages),
         "seed": args.seed,
         "episodes_per_level_batch": args.episodes_per_level_batch,
-        "dqn_hyperparameters": dqn_hyperparameters,
+        hp_key: hyperparameters,
     }
 
     # Resume: load and validate before anything else is created or written.
@@ -601,6 +637,7 @@ def _train_classic(args: argparse.Namespace) -> None:
             render_mode="human" if args.render else None,
             seed=args.seed + episode_index,
             frame_skip=args.frame_skip,
+            **obs_kwargs,
         )
 
     # A resumed run keeps its run_id, so all of its episodes live under one id in the
@@ -619,7 +656,7 @@ def _train_classic(args: argparse.Namespace) -> None:
                 "training_environment": "local_mario_engine",
                 "stages": list(args.stages),
                 "episodes_per_level_batch": args.episodes_per_level_batch,
-                "dqn_hyperparameters": dqn_hyperparameters,
+                hp_key: hyperparameters,
                 "benchmark_protocol": protocol,
             },
         },
@@ -628,7 +665,7 @@ def _train_classic(args: argparse.Namespace) -> None:
     agent = AGENT_MANAGER.create(
         args.agent,
         action_size=len(ACTION_MEANINGS),
-        **dqn_agent_kwargs,
+        **agent_kwargs,
     )
     total_env_steps = 0
     if resume_state:
@@ -638,10 +675,13 @@ def _train_classic(args: argparse.Namespace) -> None:
         # Last, so the generators continue exactly where the interrupted run left them.
         restore_rng_state(resume_state["rng"])
     agent_metadata = agent.get_snapshot_metadata()
-    print(
-        f"PyTorch device: {agent_metadata['execution_device']} "
-        f"(CUDA available: {agent_metadata['cuda_available']})"
-    )
+    if is_linear:
+        print("Device: cpu (NumPy linear agent)")
+    else:
+        print(
+            f"PyTorch device: {agent_metadata['execution_device']} "
+            f"(CUDA available: {agent_metadata['cuda_available']})"
+        )
     if agent_metadata["cuda_device_name"]:
         print(f"GPU: {agent_metadata['cuda_device_name']}")
     registry = ArtifactRegistry(args.registry)
@@ -655,7 +695,7 @@ def _train_classic(args: argparse.Namespace) -> None:
             "stages": list(args.stages),
             "episodes": args.episodes,
             "episodes_per_level_batch": args.episodes_per_level_batch,
-            "dqn_hyperparameters": dqn_hyperparameters,
+            hp_key: hyperparameters,
             "execution_device": agent_metadata["execution_device"],
             "cuda_available": agent_metadata["cuda_available"],
             "cuda_device_name": agent_metadata["cuda_device_name"],
@@ -720,7 +760,7 @@ def _train_classic(args: argparse.Namespace) -> None:
         "stages": list(args.stages),
         "episodes": args.episodes,
         "episodes_per_level_batch": args.episodes_per_level_batch,
-        "dqn_hyperparameters": dqn_hyperparameters,
+        hp_key: hyperparameters,
         "frame_skip": args.frame_skip,
         "step_semantics": {
             **_STEP_SEMANTICS,
@@ -765,9 +805,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     train = commands.add_parser(
         "train-classic",
-        help="Train a fresh DQN on rotating fixed-domain stages (legacy command name)",
+        help="Train a fresh agent on rotating fixed-domain stages (legacy command name)",
     )
-    train.add_argument("--agent", default="torch_dqn", choices=list(PIXEL_DQN_AGENTS))
+    train.add_argument("--agent", default="torch_dqn", choices=list(BENCHMARK_AGENTS))
     train.add_argument("--stages", nargs="+", default=list(DEFAULT_STAGES))
     train.add_argument("--episodes", type=int, default=500)
     train.add_argument(
@@ -778,11 +818,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=10,
         help="Number of consecutive episodes trained on each level",
     )
-    train.add_argument("--learning-rate", type=float, default=0.00025)
+    train.add_argument("--learning-rate", type=float, default=None,
+                       help="Default: 0.00025 for the DQN agents, 0.05 for linear_sarsa_fa")
     train.add_argument("--gamma", type=float, default=0.99)
     train.add_argument("--exploration-rate", type=float, default=1.0)
     train.add_argument("--exploration-decay", type=float, default=0.99999975)
     train.add_argument("--exploration-min", type=float, default=0.1)
+    train.add_argument("--trace-decay", type=float, default=0.9,
+                       help="Eligibility-trace lambda (linear_sarsa_fa only)")
+    # Replay buffer and target network: DQN agents only, ignored by linear_sarsa_fa.
     train.add_argument("--replay-batch-size", type=int, default=32)
     train.add_argument("--memory-size", type=int, default=10000)
     train.add_argument("--burnin", type=int, default=1000)

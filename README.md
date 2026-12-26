@@ -121,13 +121,14 @@ What `main.py` does:
 Supported agent names for `main.py`:
 
 - Heuristic agents: `random`, `right`, `right_jump`, `smart_heuristic`
-- Trainable agents: `tabular_q`, `torch_dqn`, `cnn_ddqn_dueling`
+- Trainable agents: `tabular_q`, `linear_sarsa_fa`, `torch_dqn`, `cnn_ddqn_dueling`
 
 Notes for trainable agents:
 
 - `tabular_q` uses the exposed Q-learning hyperparameters and works with feature-style observations.
 - `torch_dqn` is a PyTorch DDQN agent and is only registered when the PyTorch stack is installed successfully.
 - `cnn_ddqn_dueling` is the same DDQN agent with a dueling head (separate `V(s)` and `A(s,a)` streams). It accepts the same hyperparameters.
+- `linear_sarsa_fa` is on-policy SARSA(λ) with one readable weight per named feature and action. It runs on the CPU and requires `features_layers` observations; the runner switches to them automatically.
 - `torch_dqn` and `cnn_ddqn_dueling` require image observations; the runner automatically switches them to `rgb` mode when needed.
 - Existing checkpoint files are resumed automatically when passed through `--checkpoint-path` in `main.py` or `--save-agent` in `run_agent.py`.
 
@@ -189,8 +190,8 @@ python -m mario_rl_env.benchmark compare \
   --report benchmark/classic_comparison.json
 ```
 
-The comparison command currently accepts pixel-based `torch_dqn` and `cnn_ddqn_dueling` checkpoints
-with the protocol's eight-action output layer. The evaluation JSON records
+The comparison command accepts `torch_dqn`, `cnn_ddqn_dueling` and `linear_sarsa_fa` checkpoints
+(each evaluated on the observations it was trained with) with the protocol's eight-action output layer. The evaluation JSON records
 training-environment labels, library versions, seeds, per-stage
 episodes, rewards, win/death rates, and progress. It also aggregates results
 by training environment and includes pairwise mean-reward, progress, and win-rate
@@ -263,6 +264,7 @@ Built-in heuristic agents include:
 Trainable agents registered through `AGENT_MANAGER` in `mario_rl_env/ml_agents.py`:
 
 - `tabular_q`: tabular Q-learning with `alpha`, `gamma`, `epsilon`, `epsilon_decay`, and `min_epsilon`
+- `linear_sarsa_fa`: true online SARSA(λ) over the binary features of `mario_rl_env/linear_features.py`. `run_agent` uses its default hyperparameters; set them with `train-classic` (`--learning-rate`, `--trace-decay`, `--exploration-*`). `LinearSarsaAgent.load(path).top_weights(action)` lists its strongest weights by name. The experiment lives in `linear_sarsa_fa_experiment_workflow.ipynb`
 - `torch_dqn`: PyTorch DDQN with CNN-based pixel input, replay buffer, target network syncing, and checkpoint persistence for model weights plus exploration state
 - `cnn_ddqn_dueling`: `torch_dqn` with a dueling network head; checkpoints record which agent wrote them. The experiment lives in `cnn_ddqn_dueling_experiment_workflow.ipynb`
 
@@ -278,7 +280,7 @@ Checkpoint behavior:
 
 - `--save-agent FILE` writes the trained agent checkpoint.
 - If `FILE` already exists, training resumes from it.
-- For `torch_dqn` and `cnn_ddqn_dueling`, the checkpoint restores network weights, exploration rate, current step, and initialization parameters.
+- For `torch_dqn` and `cnn_ddqn_dueling`, the checkpoint restores network weights, exploration rate, current step, and initialization parameters. `linear_sarsa_fa` restores the same with its feature weights, and refuses weights trained on a different feature set.
 
 Useful options:
 

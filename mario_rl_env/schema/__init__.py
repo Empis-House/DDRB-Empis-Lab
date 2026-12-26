@@ -7,7 +7,8 @@ from .evaluation import (
 from .models import (
     ActionSpace, DDRBEconomyChallenge, DiversityQDMetrics, EnvPerformance,
     EnvironmentSpec, ExecutionContext, ExperimentRun, InlinePlayerState, Level,
-    LevelOrigin, LevelRepresentation, ObservationContract, Performance,
+    LevelOrigin, LevelRepresentation, LinearFunctionApproximation,
+    ObservationContract, Performance,
     PlayabilityOracle, PosterioriDDRBDelta, PosterioriOutcome, PrioriConditions,
     RLPlayerSnapshot, SnapshotCadenceInfo, TOP_LEVEL_MODELS, TrainingProvenance,
     TrainingState, TrajectorySidecar, export_json_schemas,
@@ -17,7 +18,7 @@ from .storage import GzipTrajectoryWriter, SQLiteExperimentStore, read_trajector
 __all__ = [
     "ActionSpace", "DDRBEconomyChallenge", "DiversityQDMetrics", "EnvPerformance",
     "EnvironmentSpec", "ExecutionContext", "ExperimentRun", "GzipTrajectoryWriter",
-    "InlinePlayerState", "Level", "LevelOrigin", "LevelRepresentation",
+    "InlinePlayerState", "Level", "LevelOrigin", "LevelRepresentation", "LinearFunctionApproximation",
     "ObservationContract", "Performance", "PlayabilityOracle", "PosterioriDDRBDelta",
     "PosterioriOutcome", "PrioriConditions", "RLPlayerSnapshot", "SQLiteExperimentStore",
     "SnapshotCadenceInfo", "TOP_LEVEL_MODELS", "TrainingProvenance", "TrainingState",

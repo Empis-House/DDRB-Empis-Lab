@@ -8,7 +8,7 @@ import uuid
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-from ..constants import PIXEL_DQN_AGENTS
+from ..constants import LINEAR_FA_AGENTS, PIXEL_DQN_AGENTS
 from .models import (
     EnvPerformance, EnvironmentSpec, ExecutionContext, ExperimentRun, InlinePlayerState,
     Level, LevelOrigin, Performance, PosterioriDDRBDelta, PosterioriOutcome,
@@ -65,9 +65,10 @@ def make_player_snapshot(
     family = metadata.get("agent_family")
     if family is None:
         family = "value_based_drl" if agent_name in PIXEL_DQN_AGENTS else (
-            "tabular_rl" if agent_name == "tabular_q" else "heuristic"
+            "linear_rl" if agent_name in LINEAR_FA_AGENTS
+            else "tabular_rl" if agent_name == "tabular_q" else "heuristic"
         )
-    trainable = bool(metadata.get("is_trainable", agent_name in {"tabular_q", *PIXEL_DQN_AGENTS}))
+    trainable = bool(metadata.get("is_trainable", agent_name in {"tabular_q", *PIXEL_DQN_AGENTS, *LINEAR_FA_AGENTS}))
     return RLPlayerSnapshot(
         player_snapshot_id=str(uuid.uuid4()),
         agent_id=agent_id,
@@ -82,6 +83,7 @@ def make_player_snapshot(
         action_space=metadata.get("action_space", {"num_actions": getattr(agent, "action_size", 8)}),
         hyperparameters=metadata.get("hyperparameters", {}),
         network_architecture=metadata.get("network_architecture"),
+        function_approximation=metadata.get("function_approximation"),
         agent_init_seed=seed,
         training_state=TrainingState(
             total_env_steps=total_env_steps,

@@ -24,13 +24,14 @@ python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.t
 python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps\Processed\mario-1-1.txt --agent torch_dqn --episodes 100 --obs rgb --save-agent checkpoints\dqn-fixed.pt --history-file history\dqn-fixed.json --save-csv history\dqn-fixed.csv --save-replay history\dqn-fixed-replay.json
 ```
 
-Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `tabular_q` supports `features` and `tiles`; `torch_dqn` and `cnn_ddqn_dueling` expect `rgb`.
+Expected artifacts: episode CSV/replay/history files and a `.pt` agent checkpoint. `tabular_q` supports `features` and `tiles`; `torch_dqn` and `cnn_ddqn_dueling` expect `rgb`; `linear_sarsa_fa` expects `features_layers`.
 
 ## 3. Stage 1 Fixed-Domain Baseline
 
 ```bash
 python -m mario_rl_env.benchmark train-classic --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 1 --checkpoint checkpoints\classic-seed1.pt --report benchmark\classic-seed1.json
 python -m mario_rl_env.benchmark train-classic --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 2 --checkpoint checkpoints\classic-seed2.pt --report benchmark\classic-seed2.json
+python -m mario_rl_env.benchmark train-classic --agent linear_sarsa_fa --stages 1-1 1-2 2-1 4-2 --episodes 500 --batch-size 10 --seed 1 --checkpoint checkpoints\classic-sarsa-seed1.pt --report benchmark\classic-sarsa-seed1.json
 python -m mario_rl_env.benchmark compare --model random=random --training-env classic-seed1=local_mario_engine --stages 1-1 1-2 2-1 4-2 --episodes 5 --seed 100 --report benchmark\classic-comparison.json
 ```
 

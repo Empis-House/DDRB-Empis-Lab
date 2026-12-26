@@ -32,7 +32,7 @@ from typing import Callable, Optional, Union
 
 import gymnasium as gym
 from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig
-from mario_rl_env.constants import PIXEL_DQN_AGENTS
+from mario_rl_env.constants import REQUIRED_OBS_MODE
 from mario_rl_env.ml_agents import AGENT_MANAGER, RLAgent, run_training_loop
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -354,13 +354,14 @@ def run(
     if env is None and map_path is None:
         raise ValueError("Either map_path or env must be provided.")
 
-    if agent_name in PIXEL_DQN_AGENTS and obs_mode != "rgb":
+    required_obs_mode = REQUIRED_OBS_MODE.get(agent_name, obs_mode)
+    if obs_mode != required_obs_mode:
         if verbose:
             print(
-                f"[Agent] {agent_name} requires pixel observations. "
-                f"Overriding obs_mode '{obs_mode}' -> 'rgb'."
+                f"[Agent] {agent_name} requires {required_obs_mode!r} observations. "
+                f"Overriding obs_mode '{obs_mode}' -> '{required_obs_mode}'."
             )
-        obs_mode = "rgb"
+        obs_mode = required_obs_mode
 
     render_mode = "human" if render or render_last else "rgb_array" if obs_mode == "rgb" else None
 

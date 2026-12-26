@@ -352,6 +352,7 @@ def make_classic_env(
     render_mode: Optional[str] = None,
     seed: Optional[int] = None,
     frame_skip: int = 1,
+    obs_mode: str = "rgb",
 ) -> BenchmarkProtocolWrapper:
     if re.fullmatch(r"\d+-\d+", stage):
         filename = f"mario-{stage}.txt"
@@ -381,7 +382,7 @@ def make_classic_env(
 
     from .env import MarioEnv
 
-    env = MarioEnv(map_path=str(map_path), render_mode=render_mode)
+    env = MarioEnv(map_path=str(map_path), obs_mode=obs_mode, render_mode=render_mode)
     return _with_frame_skip(BenchmarkProtocolWrapper(
         env,
         backend="local",

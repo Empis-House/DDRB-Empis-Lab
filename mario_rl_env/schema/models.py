@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 AgentFamily = Literal[
-    "heuristic", "tabular_rl", "value_based_drl", "policy_gradient_drl",
+    "heuristic", "tabular_rl", "linear_rl", "value_based_drl", "policy_gradient_drl",
     "actor_critic_drl", "planning_search", "human",
 ]
 EvaluationStage = Literal[
@@ -47,6 +47,30 @@ class ActionSpace(SchemaModel):
     space_type: Literal["discrete_8", "custom"] = "discrete_8"
     num_actions: int = Field(default=8, ge=1)
     frame_skip: int = Field(default=1, ge=1)
+
+
+class LinearFunctionApproximation(SchemaModel):
+    """What a linear agent's weights refer to: Q(s, a) = sum of w[a, i] over active features i."""
+
+    algorithm: str
+    feature_set: str
+    feature_groups: dict[str, int] = Field(default_factory=dict)
+    contexts: list[str] = Field(default_factory=list)
+    num_features: int = Field(ge=1)
+    num_weights: int = Field(ge=1)
+    nonzero_weights: int = Field(default=0, ge=0)
+    weight_l2_norm: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def feature_count_matches_groups(self) -> "LinearFunctionApproximation":
+        expected = sum(self.feature_groups.values()) * max(1, len(self.contexts))
+        if self.feature_groups and self.num_features != expected:
+            raise ValueError(
+                f"num_features must be the grouped features times the contexts ({expected})"
+            )
+        if self.nonzero_weights > self.num_weights:
+            raise ValueError("nonzero_weights cannot exceed num_weights")
+        return self
 
 
 class TrainingState(SchemaModel):
@@ -87,6 +111,7 @@ class RLPlayerSnapshot(SchemaModel):
     action_space: ActionSpace = Field(default_factory=ActionSpace)
     hyperparameters: dict[str, Any] = Field(default_factory=dict)
     network_architecture: dict[str, Any] | None = None
+    function_approximation: LinearFunctionApproximation | None = None
     agent_init_seed: int | None = None
     training_state: TrainingState = Field(default_factory=TrainingState)
     snapshot_cadence_info: SnapshotCadenceInfo = Field(default_factory=SnapshotCadenceInfo)

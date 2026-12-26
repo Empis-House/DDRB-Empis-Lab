@@ -307,36 +307,45 @@ class MarioEnv(gym.Env):
             self._renderer.init()
         return self._renderer.get_observation_array(self._gs, target_size=self.rgb_size)
 
+    def _window_left(self) -> int:
+        """Map column of the tile window's first column (negative near the level start)."""
+        return int(self._gs.mario.cx // TILE_SIZE) - OBS_TILES_W // 2
+
     def _tile_window(self, n_rows: int = OBS_TILES_H) -> np.ndarray:
         """
-        Copy the n_rows × OBS_TILES_W int8 tile window around Mario.
+        Copy the n_rows × OBS_TILES_W int8 tile window centred on Mario: the tile
+        under his centre is always cell [OBS_TILES_H // 2, OBS_TILES_W // 2],
+        wherever the camera is.
 
-        Out-of-bounds cells match TileMap.get(): GROUND at or below the bottom
-        of the map (in any column), AIR (0) above it and to either side.
+        Out-of-bounds cells are GROUND at or below the bottom of the map and AIR (0)
+        above it, like TileMap.get(). Columns past either side repeat the edge column,
+        because AIR there would look like a pit next to the goal.
         """
         gs = self._gs
         tm = gs.tilemap
         top = int(gs.mario.cy // TILE_SIZE) - OBS_TILES_H // 2
-        left = int(gs.cam_x // TILE_SIZE)
+        left = self._window_left()
 
         window = np.zeros((n_rows, OBS_TILES_W), dtype=np.int8)
         r0, r1 = max(top, 0), min(top + n_rows, tm.height)
         c0, c1 = max(left, 0), min(left + OBS_TILES_W, tm.width)
         if r0 < r1 and c0 < c1:
             window[r0 - top:r1 - top, c0 - left:c1 - left] = tm.tiles[r0:r1, c0:c1]
+            window[:, :c0 - left] = window[:, c0 - left, None]
+            window[:, c1 - left:] = window[:, c1 - left - 1, None]
         window[max(tm.height - top, 0):] = TileType.GROUND
         return window
 
     def _make_tile_obs(self) -> np.ndarray:
         """
         Build a OBS_TILES_H × OBS_TILES_W int8 grid centred on Mario.
-        Out-of-bounds tiles follow TileMap.get(): GROUND below the map, else AIR.
+        See _tile_window for out-of-bounds tiles.
         Enemy positions are encoded as a special value (len(TileType)).
         """
         gs = self._gs
         mario = gs.mario
         mario_row = int(mario.cy // TILE_SIZE)
-        start_col = gs.cam_x // TILE_SIZE
+        start_col = self._window_left()
         half_h = OBS_TILES_H // 2
 
         grid = self._tile_window()
