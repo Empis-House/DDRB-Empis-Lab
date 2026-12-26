@@ -221,7 +221,10 @@ class BenchmarkProtocolWrapper(gym.Wrapper):
                 "steps": self._steps,
                 "coins": self._coins,
                 "max_x": float(self._max_progress),
+                # Same value under both names: the experiment store reads the first,
+                # the benchmark reports the second.
                 "progress_max_tiles": float(self._max_progress),
+                "max_progress_tiles": float(self._max_progress),
                 "won": won,
                 "died": died,
                 "termination_reason": (

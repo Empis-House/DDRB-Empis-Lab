@@ -21,11 +21,11 @@ from .benchmark_protocol import (
     make_classic_env,
     protocol_metadata,
 )
-from .constants import BENCHMARK_AGENTS, LINEAR_FA_AGENTS, REQUIRED_OBS_MODE
+from .constants import BENCHMARK_AGENTS, LINEAR_FA_AGENTS, REQUIRED_OBS_MODE, TABULAR_AGENTS
 
 # Used when --learning-rate is not given: Adam step size for the DQN agents, fraction of the
-# error corrected per step for the linear one.
-DEFAULT_LEARNING_RATE = {"linear_sarsa_fa": 0.05}
+# error corrected per step for the linear and tabular ones.
+DEFAULT_LEARNING_RATE = {"linear_sarsa_fa": 0.05, "tabular_q": 0.1}
 DQN_LEARNING_RATE = 0.00025
 
 DEFAULT_STAGES = ("1-1", "1-2", "2-1", "4-2")
@@ -65,7 +65,10 @@ def _load_dqn_checkpoint(path: str):
             f"Checkpoint has {agent.action_size} actions; benchmark protocol requires "
             f"{len(ACTION_MEANINGS)}. Train a fresh checkpoint with this protocol."
         )
-    agent.exploration_rate = 0.0
+    if hasattr(agent, "q_table"):
+        agent.epsilon = agent.min_epsilon = 0.0
+    else:
+        agent.exploration_rate = 0.0
     return agent
 
 
@@ -473,7 +476,9 @@ def _read_resume_state(path: Path) -> dict:
 
 def _hyperparameters_key(agent_name: str) -> str:
     """Name of the hyperparameter block in reports, resume files and the registry."""
-    return "sarsa_hyperparameters" if agent_name in LINEAR_FA_AGENTS else "dqn_hyperparameters"
+    if agent_name in LINEAR_FA_AGENTS:
+        return "sarsa_hyperparameters"
+    return "tabular_hyperparameters" if agent_name in TABULAR_AGENTS else "dqn_hyperparameters"
 
 
 def _check_resume_config(saved: dict, current: dict, path: Path) -> None:
@@ -527,6 +532,7 @@ def _train_classic(args: argparse.Namespace) -> None:
     if not args.stages or args.episodes <= 0 or args.episodes_per_level_batch <= 0:
         raise ValueError("Stages, episodes, and episodes per level batch must be positive")
     is_linear = args.agent in LINEAR_FA_AGENTS
+    is_tabular = args.agent in TABULAR_AGENTS
     learning_rate = (
         DEFAULT_LEARNING_RATE.get(args.agent, DQN_LEARNING_RATE)
         if args.learning_rate is None else args.learning_rate
@@ -545,6 +551,9 @@ def _train_classic(args: argparse.Namespace) -> None:
             raise ValueError(
                 "linear_sarsa_fa needs --learning-rate in (0, 1] and --trace-decay in [0, 1]"
             )
+    elif is_tabular:
+        if learning_rate > 1:
+            raise ValueError("tabular_q needs --learning-rate in (0, 1]")
     elif (
         args.replay_batch_size <= 0
         or args.memory_size < args.replay_batch_size
@@ -576,6 +585,17 @@ def _train_classic(args: argparse.Namespace) -> None:
     if is_linear:
         hyperparameters["trace_decay"] = args.trace_decay
         agent_kwargs = dict(hyperparameters)
+    elif is_tabular:
+        # The agent keeps the parameter names of run_agent's --alpha/--epsilon options.
+        agent_kwargs = {
+            "alpha": learning_rate,
+            "gamma": args.gamma,
+            "epsilon": args.exploration_rate,
+            "epsilon_decay": args.exploration_decay,
+            "min_epsilon": args.exploration_min,
+            "epsilon_decay_unit": "decision",
+            "frame_skip": args.frame_skip,
+        }
     else:
         hyperparameters.update({
             "replay_batch_size": args.replay_batch_size,
@@ -677,6 +697,8 @@ def _train_classic(args: argparse.Namespace) -> None:
     agent_metadata = agent.get_snapshot_metadata()
     if is_linear:
         print("Device: cpu (NumPy linear agent)")
+    elif is_tabular:
+        print("Device: cpu (Q-table)")
     else:
         print(
             f"PyTorch device: {agent_metadata['execution_device']} "
@@ -819,14 +841,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of consecutive episodes trained on each level",
     )
     train.add_argument("--learning-rate", type=float, default=None,
-                       help="Default: 0.00025 for the DQN agents, 0.05 for linear_sarsa_fa")
+                       help="Default: 0.00025 for the DQN agents, 0.05 for linear_sarsa_fa, "
+                            "0.1 for tabular_q")
     train.add_argument("--gamma", type=float, default=0.99)
     train.add_argument("--exploration-rate", type=float, default=1.0)
-    train.add_argument("--exploration-decay", type=float, default=0.99999975)
+    train.add_argument("--exploration-decay", type=float, default=0.9999988)
     train.add_argument("--exploration-min", type=float, default=0.1)
     train.add_argument("--trace-decay", type=float, default=0.9,
                        help="Eligibility-trace lambda (linear_sarsa_fa only)")
-    # Replay buffer and target network: DQN agents only, ignored by linear_sarsa_fa.
+    # Replay buffer and target network: DQN agents only, ignored by the others.
     train.add_argument("--replay-batch-size", type=int, default=32)
     train.add_argument("--memory-size", type=int, default=10000)
     train.add_argument("--burnin", type=int, default=1000)

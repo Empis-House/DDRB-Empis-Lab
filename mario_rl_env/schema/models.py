@@ -311,7 +311,7 @@ class PrioriConditions(SchemaModel):
 class PosterioriOutcome(SchemaModel):
     termination_reason: Literal[
         "win_flag", "death_enemy", "death_pit", "death_time",
-        "truncated_step_cap", "manual_abort", "unknown",
+        "truncated_step_cap", "truncated_stuck", "manual_abort", "unknown",
     ] = "unknown"
     terminated: bool = False
     truncated: bool = False

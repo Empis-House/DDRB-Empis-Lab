@@ -166,7 +166,7 @@ def record_episode(
     elif died:
         reason = "death_enemy"
     elif truncated:
-        reason = "truncated_step_cap"
+        reason = "truncated_stuck" if info.get("stuck_horizontally") else "truncated_step_cap"
     else:
         reason = "unknown"
     progress = float(info.get("progress_tiles", info.get("progress_max_tiles", 0.0)) or 0.0)

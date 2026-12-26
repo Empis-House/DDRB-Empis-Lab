@@ -1,7 +1,7 @@
 import sys, os
 # Ensure repo root is on path for local imports
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from mario_rl_env.ml_agents import TabularQAgent, run_training_loop
+from mario_rl_env.ml_agents import TabularQAgent, default_state_encoder, run_training_loop
 import gymnasium as gym
 import numpy as np
 
@@ -30,7 +30,7 @@ class ToyEnv(gym.Env):
         return np.array([self._state], dtype=np.int32), float(reward), terminated, truncated, {}
 
 if __name__ == '__main__':
-    agent = TabularQAgent(action_size=3, alpha=0.5, epsilon=0.5, epsilon_decay=0.99)
+    agent = TabularQAgent(action_size=3, state_encoder=default_state_encoder, alpha=0.5, epsilon=0.5, epsilon_decay=0.99)
     history = run_training_loop(lambda: ToyEnv(), agent, n_episodes=200, batch_size=1, debug=True, verbose=True)
     print('Done. Last 5 episodes:')
     print(history[-5:])

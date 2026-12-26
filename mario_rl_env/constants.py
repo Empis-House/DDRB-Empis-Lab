@@ -29,11 +29,13 @@ HORIZONTAL_STUCK_STEPS: int = 1000    # stop after this many frames without new 
 PIXEL_DQN_AGENTS: Tuple[str, ...] = ("torch_dqn", "cnn_ddqn_dueling")
 # Linear function approximation on features_layers; shares train-classic, not the DQN settings.
 LINEAR_FA_AGENTS: Tuple[str, ...] = ("linear_sarsa_fa",)
-BENCHMARK_AGENTS: Tuple[str, ...] = PIXEL_DQN_AGENTS + LINEAR_FA_AGENTS
+# Q-table over the compact state of tabular_features; also reads features_layers.
+TABULAR_AGENTS: Tuple[str, ...] = ("tabular_q",)
+BENCHMARK_AGENTS: Tuple[str, ...] = PIXEL_DQN_AGENTS + LINEAR_FA_AGENTS + TABULAR_AGENTS
 # Agents that work with one observation mode only.
 REQUIRED_OBS_MODE = {
     **{name: "rgb" for name in PIXEL_DQN_AGENTS},
-    **{name: "features_layers" for name in LINEAR_FA_AGENTS},
+    **{name: "features_layers" for name in LINEAR_FA_AGENTS + TABULAR_AGENTS},
 }
 
 # ── Physics ───────────────────────────────────────────────────────────────────

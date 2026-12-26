@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import gymnasium as gym
 import numpy as np
 
-from mario_rl_env import linear_features
+from mario_rl_env import linear_features, tabular_features
 from mario_rl_env.artifact_registry import ArtifactRegistry, CheckpointManager, DEFAULT_REGISTRY_PATH, ExecutionConfig
 from mario_rl_env.benchmark_protocol import ACTION_MEANINGS
 
@@ -66,7 +66,7 @@ class RLAgent(abc.ABC):
             "alpha", "gamma", "epsilon", "epsilon_decay", "min_epsilon", "learning_rate",
             "exploration_rate", "exploration_decay", "exploration_min",
             "batch_size", "memory_size", "burnin", "learn_every", "sync_every", "save_every",
-            "frame_skip", "trace_decay",
+            "frame_skip", "trace_decay", "epsilon_decay_unit",
         )
         device = getattr(self, "device", None)
         is_torch_dqn = isinstance(self, TorchDQNAgent)
@@ -226,44 +226,86 @@ class RandomAgent(RLAgent):
         return int(np.random.randint(self.action_size))
 
 
-def default_state_encoder(obs: np.ndarray) -> StateKey:
-    arr = np.asarray(obs, dtype=np.float32).flatten()
+def default_state_encoder(obs: np.ndarray, jump_held: bool = False) -> StateKey:
+    """Whole observation as the key: only for toy problems with small observations."""
+    arr = np.asarray(obs).flatten()
     if arr.size == 0:
         return tuple()
 
     if np.issubdtype(arr.dtype, np.integer):
         return tuple(int(x) for x in arr.tolist())
 
-    clipped = np.tanh(arr)
+    clipped = np.tanh(arr.astype(np.float32))
     bins = np.floor(clipped * 5.0).astype(int)
     return tuple(int(x) for x in bins.tolist())
 
 
 class TabularQAgent(RLAgent):
-    """Simple tabular Q-learning agent for discrete or encoded observations."""
+    """Off-policy tabular control: one-step Q-learning over a compact discrete state.
+
+    The state is ``tabular_features.encode_state`` of a ``features_layers`` observation. Another
+    ``state_encoder(obs, jump_held)`` can be passed for other environments, but its checkpoints
+    cannot be loaded back.
+
+    ``epsilon_decay`` is applied once per episode (``run_agent``'s convention) or once per
+    decision (the schedule ``train-classic`` shares between agents), see ``epsilon_decay_unit``.
+    """
+
+    AGENT_NAME = "tabular_q"
+    OBS_MODE = "features_layers"
 
     def __init__(
         self,
         action_size: int,
-        state_encoder: Callable[[np.ndarray], StateKey] = default_state_encoder,
+        state_encoder: Callable[[np.ndarray, bool], StateKey] = tabular_features.encode_state,
         alpha: float = 0.1,
         gamma: float = 0.99,
         epsilon: float = 0.2,
         epsilon_decay: float = 0.995,
         min_epsilon: float = 0.01,
+        epsilon_decay_unit: str = "episode",
+        frame_skip: int = 1,
     ) -> None:
-        super().__init__(action_size=action_size)
+        super().__init__(action_size=int(action_size))
+        if not 0 < alpha <= 1:
+            raise ValueError("alpha must be in (0, 1]")
+        if epsilon_decay_unit not in ("episode", "decision"):
+            raise ValueError("epsilon_decay_unit must be 'episode' or 'decision'")
+        if int(frame_skip) < 1:
+            raise ValueError("frame_skip must be a positive integer")
         self.state_encoder = state_encoder
         self.alpha = float(alpha)
         self.gamma = float(gamma)
         self.epsilon = float(epsilon)
         self.epsilon_decay = float(epsilon_decay)
         self.min_epsilon = float(min_epsilon)
+        self.epsilon_decay_unit = epsilon_decay_unit
+        # As in TorchDQNAgent: applied by the environment wrapper, stored for evaluation.
+        self.frame_skip = int(frame_skip)
+        # curr_step counts decisions (act() calls), not engine frames.
+        self.curr_step = 0
         self.q_table: Dict[StateKey, np.ndarray] = {}
+        # Updates per state and action: how much evidence is behind each Q-value.
+        self.visits: Dict[StateKey, np.ndarray] = {}
+        self._start_episode()
+
+    @property
+    def state_set(self) -> str:
+        """Name of the state encoding, stored in checkpoints."""
+        if self.state_encoder is tabular_features.encode_state:
+            return tabular_features.STATE_SET
+        return f"custom:{getattr(self.state_encoder, '__name__', type(self.state_encoder).__name__)}"
+
+    def _start_episode(self) -> None:
+        self._jump_held = False
+        self._state: Optional[StateKey] = None  # state of the last act()
+        # (next_obs, its state) from observe(), so the next act() does not encode it again
+        self._next: Optional[Tuple[np.ndarray, StateKey]] = None
 
     def _ensure_state(self, state: StateKey) -> np.ndarray:
         if state not in self.q_table:
-            self.q_table[state] = np.zeros(self.action_size, dtype=np.float32)
+            self.q_table[state] = np.zeros(self.action_size, dtype=np.float64)
+            self.visits[state] = np.zeros(self.action_size, dtype=np.int64)
         return self.q_table[state]
 
     def resize_action_space(self, new_action_size: int) -> None:
@@ -275,12 +317,12 @@ class TabularQAgent(RLAgent):
         new_size = int(new_action_size)
         if new_size == self.action_size:
             return
-        for state, q in list(self.q_table.items()):
-            new_q = np.zeros(new_size, dtype=np.float32)
-            copy_len = min(len(q), new_size)
-            if copy_len > 0:
-                new_q[:copy_len] = q[:copy_len]
-            self.q_table[state] = new_q
+        copy_len = min(self.action_size, new_size)
+        for table in (self.q_table, self.visits):
+            for state, values in table.items():
+                resized = np.zeros(new_size, dtype=values.dtype)
+                resized[:copy_len] = values[:copy_len]
+                table[state] = resized
         self.action_size = new_size
 
     def attach_env(self, env: gym.Env) -> None:
@@ -304,11 +346,25 @@ class TabularQAgent(RLAgent):
             self.resize_action_space(int(action_n))
 
     def act(self, obs: np.ndarray) -> int:
-        state = self.state_encoder(obs)
-        q_values = self._ensure_state(state)
-        if np.random.rand() < self.epsilon:
-            return int(np.random.randint(self.action_size))
-        return int(int(np.argmax(q_values)))
+        """Epsilon-greedy. Ties, and so states never seen in training, are broken at random:
+        always taking the first action would mean NOOP, which never leaves an unknown state."""
+        if self._next is not None and self._next[0] is obs:
+            self._state = self._next[1]
+        else:
+            self._state = self.state_encoder(obs, self._jump_held)
+        self._next = None
+        q_values = self.q_table.get(self._state)
+        if q_values is None or np.random.rand() < self.epsilon:
+            action = int(np.random.randint(self.action_size))
+        else:
+            best = np.flatnonzero(q_values == q_values.max())
+            action = int(best[0] if best.size == 1 else np.random.choice(best))
+        if self.epsilon_decay_unit == "decision":
+            self._decay_epsilon()
+        # The engine ignores a jump still held on landing, so it is part of the next state.
+        self._jump_held = action in _JUMP_ACTIONS
+        self.curr_step += 1
+        return action
 
     def observe(
         self,
@@ -318,15 +374,148 @@ class TabularQAgent(RLAgent):
         next_obs: np.ndarray,
         done: bool,
     ) -> None:
-        state = self.state_encoder(obs)
-        next_state = self.state_encoder(next_obs)
+        if self._state is None:
+            raise RuntimeError("TabularQAgent.observe() must follow act() on the same state")
+        state, self._state = self._state, None
+        action = int(action)
+        self._jump_held = action in _JUMP_ACTIONS
+        target = float(reward)
+        if not done:
+            next_state = self.state_encoder(next_obs, self._jump_held)
+            self._next = (next_obs, next_state)
+            q_next = self.q_table.get(next_state)
+            if q_next is not None:
+                target += self.gamma * float(q_next.max())
         q_values = self._ensure_state(state)
-        q_next = self._ensure_state(next_state)
-        target = reward + self.gamma * np.max(q_next) * (0.0 if done else 1.0)
         q_values[action] += self.alpha * (target - q_values[action])
+        self.visits[state][action] += 1
+
+    def _decay_epsilon(self) -> None:
+        self.epsilon = max(self.epsilon * self.epsilon_decay, self.min_epsilon)
 
     def reset(self) -> None:
-        self.epsilon = max(self.epsilon * self.epsilon_decay, self.min_epsilon)
+        self._start_episode()
+        if self.epsilon_decay_unit == "episode":
+            self._decay_epsilon()
+
+    def top_states(self, n: int = 10) -> List[Dict[str, Any]]:
+        """The ``n`` most updated states with their greedy action, for inspection."""
+        order = sorted(self.visits, key=lambda state: -int(self.visits[state].sum()))[:n]
+        readable = self.state_encoder is tabular_features.encode_state
+        return [
+            {
+                "state": tabular_features.describe_state(state) if readable else state,
+                "updates": int(self.visits[state].sum()),
+                "greedy_action": (
+                    ACTION_MEANINGS[int(self.q_table[state].argmax())]
+                    if self.action_size == len(ACTION_MEANINGS)
+                    else int(self.q_table[state].argmax())
+                ),
+                "q_values": self.q_table[state].tolist(),
+            }
+            for state in order
+        ]
+
+    def get_snapshot_metadata(self) -> Dict[str, Any]:
+        metadata = super().get_snapshot_metadata()
+        metadata.update({
+            "framework_backend": "numpy",
+            "action_space": {"num_actions": self.action_size, "frame_skip": self.frame_skip},
+            "execution_device": "cpu",
+        })
+        if self.state_encoder is tabular_features.encode_state:
+            metadata["observation_contract"] = {
+                "obs_mode": self.OBS_MODE,
+                "shape": [linear_features.OBS_SIZE],
+                "preprocessing": self.state_set,
+            }
+        return metadata
+
+    def training_state(self) -> Dict[str, Any]:
+        """Everything needed to continue training from an episode boundary."""
+        states = list(self.q_table)
+        return {
+            "state_set": self.state_set,
+            "states": torch.tensor(states, dtype=torch.int64),
+            "q_values": torch.from_numpy(
+                np.array([self.q_table[s] for s in states], dtype=np.float64)
+                .reshape(len(states), self.action_size)
+            ),
+            "visits": torch.from_numpy(
+                np.array([self.visits[s] for s in states], dtype=np.int64)
+                .reshape(len(states), self.action_size)
+            ),
+            "epsilon": self.epsilon,
+            "curr_step": self.curr_step,
+        }
+
+    def load_training_state(self, state: Dict[str, Any]) -> None:
+        if state["state_set"] != self.state_set:
+            raise ValueError(
+                f"Q-table was trained on state set {state['state_set']!r}; "
+                f"this agent computes {self.state_set!r}"
+            )
+        q_values, visits = state["q_values"].numpy(), state["visits"].numpy()
+        if q_values.shape[1] != self.action_size:
+            raise ValueError(f"Expected {self.action_size} actions, got {q_values.shape[1]}")
+        keys = [tuple(key) for key in state["states"].tolist()]
+        self.q_table = {key: row.copy() for key, row in zip(keys, q_values)}
+        self.visits = {key: row.copy() for key, row in zip(keys, visits)}
+        self.epsilon = float(state["epsilon"])
+        self.curr_step = int(state["curr_step"])
+        self._start_episode()
+
+    def save(self, path: str) -> None:
+        """Save the Q-table, exploration state and constructor parameters."""
+        if not path:
+            return
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        checkpoint = {
+            "agent_name": self.AGENT_NAME,
+            **self.training_state(),
+            "ddrb_episodes_completed": getattr(self, "_ddrb_episodes_completed", 0),
+            "init_params": {
+                "action_size": self.action_size,
+                "alpha": self.alpha,
+                "gamma": self.gamma,
+                "epsilon_decay": self.epsilon_decay,
+                "min_epsilon": self.min_epsilon,
+                "epsilon_decay_unit": self.epsilon_decay_unit,
+                "frame_skip": self.frame_skip,
+            },
+        }
+        tmp_path = f"{path}.tmp"
+        try:
+            torch.save(checkpoint, tmp_path)
+            os.replace(tmp_path, path)
+        except BaseException:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
+        print(f"[Agent] Saved Q-table checkpoint to {path} ({len(self.q_table)} states)")
+
+    @classmethod
+    def load(cls, path: str) -> "TabularQAgent":
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+        try:
+            checkpoint = torch.load(path, map_location="cpu")
+        except pickle.UnpicklingError as error:
+            raise ValueError(
+                f"{path} is not a current tabular_q checkpoint. Older ones were pickles keyed by "
+                "the raw observation and cannot be converted: use a new path to train again"
+            ) from error
+        saved_name = checkpoint.get("agent_name", "torch_dqn")
+        if saved_name != cls.AGENT_NAME:
+            raise ValueError(
+                f"Checkpoint {path} belongs to agent {saved_name!r}, not {cls.AGENT_NAME!r}"
+            )
+        agent = cls(**checkpoint["init_params"])
+        agent.load_training_state(checkpoint)
+        agent._ddrb_episodes_completed = int(checkpoint.get("ddrb_episodes_completed", 0))
+        print(f"[Agent] Loaded Q-table checkpoint from {path} ({len(agent.q_table)} states)")
+        return agent
 
 
 # ── PyTorch DDQN Agent (from mario_rl_tutorial.ipynb) ─────────────────────
@@ -449,7 +638,7 @@ class TorchDQNAgent(RLAgent):
         learning_rate: float = 0.00025,
         gamma: float = 0.99,
         exploration_rate: float = 1.0,
-        exploration_decay: float = 0.99999975,
+        exploration_decay: float = 0.9999988,
         exploration_min: float = 0.1,
         batch_size: int = 32,
         memory_size: int = 10000,
@@ -900,7 +1089,7 @@ class LinearSarsaAgent(RLAgent):
         gamma: float = 0.99,
         trace_decay: float = 0.9,
         exploration_rate: float = 1.0,
-        exploration_decay: float = 0.99999975,
+        exploration_decay: float = 0.9999988,
         exploration_min: float = 0.1,
         frame_skip: int = 1,
     ) -> None:
@@ -1114,10 +1303,10 @@ class LinearSarsaAgent(RLAgent):
         self.reset()
 
 
-def load_benchmark_checkpoint(path: str) -> Union[TorchDQNAgent, LinearSarsaAgent]:
+def load_benchmark_checkpoint(path: str) -> Union[TorchDQNAgent, LinearSarsaAgent, TabularQAgent]:
     """Load a train-classic checkpoint with the agent class that wrote it."""
     name = torch.load(path, map_location="cpu").get("agent_name", "torch_dqn")
-    for agent_class in (TorchDQNAgent, CNNDuelingDDQNAgent, LinearSarsaAgent):
+    for agent_class in (TorchDQNAgent, CNNDuelingDDQNAgent, LinearSarsaAgent, TabularQAgent):
         if agent_class.AGENT_NAME == name:
             return agent_class.load(path)
     raise ValueError(f"Checkpoint {path} belongs to unknown agent {name!r}")
@@ -1317,8 +1506,8 @@ def run_training_loop(
             if debug and debug_tracked is None:
                 try:
                     state_enc = None
-                    if hasattr(agent, "state_encoder"):
-                        state_enc = agent.state_encoder(np.asarray(obs))
+                    if hasattr(agent, "q_table"):
+                        state_enc = agent._state
                     q_before = None
                     if state_enc is not None and hasattr(agent, "q_table"):
                         q_before = np.copy(agent.q_table.get(state_enc, np.zeros(agent.action_size, dtype=np.float32)))
