@@ -1,0 +1,115 @@
+# ============================================================================
+# Default configuration. Copy this file, edit what you need, and pass it with
+#   python run_pipeline.py --config my_config.yaml
+# Keys you omit fall back to the values below.
+# ============================================================================
+
+db_path: experiments.sqlite3
+output_dir: outputs
+random_seed: 0
+
+# ---------------------------------------------------------------------------
+# Experimental design
+# ---------------------------------------------------------------------------
+# What is being compared. "agent_family" (e.g. value_based_drl vs policy_gradient)
+# or "agent_name" (individual algorithms).
+group_col: agent_family
+
+# Every analysis is run independently inside each combination ("slice") of these
+# columns, so training episodes are never mixed with held-out evaluation episodes,
+# and in-distribution is never mixed with out-of-distribution. New values that
+# appear in future data are picked up automatically.
+slice_by: [evaluation_stage, evaluation_mode, split_role, distribution_split]
+
+# Group comparisons are run pooled over training sets ([]) and within each one.
+strata: [[], [training_set]]
+
+# A group needs at least this many runs (independent replicates) in a slice
+# before any p-value is reported. Below it, only descriptives are produced.
+min_runs_per_group: 3
+
+# evaluation_mode values for which learning dynamics are meaningful.
+learning_modes: [training]
+learning_min_episodes: 20
+
+# ---------------------------------------------------------------------------
+# Training-set labelling (what the agent was trained on)
+# ---------------------------------------------------------------------------
+training_set:
+  # evaluation_mode values that count as "the agent is training on these levels"
+  training_modes: [training]
+  # For evaluation episodes the set is recovered from the evaluated checkpoint's
+  # file name, e.g. ".../set-03-1-1__2-1__gen-n-2_1.pt" -> "1-1+2-1+gen-n-2_1"
+  checkpoint_regex: 'set-\d+-(?P<levels>.+?)\.pt$'
+  level_separator: '__'
+  strip_prefixes: ['mario-']
+
+# ---------------------------------------------------------------------------
+# Data integrity
+# ---------------------------------------------------------------------------
+# |protocol_reward_total - sum(components)| above this is reported.
+reward_reconciliation_tol: 1.0e-6
+
+# ---------------------------------------------------------------------------
+# Normalisation (difficulty differs enormously between levels)
+# ---------------------------------------------------------------------------
+normalise:
+  # Where progress_score comes from:
+  #   auto    -> logged progress ratio if logged for EVERY episode, else derived from the reward
+  #   logged  -> always the logged ratio (NaN where missing)
+  #   derived -> always derived from the reward
+  progress_source: auto
+  # Minimum usable range of the implied-progress proxy, as a fraction of its level maximum.
+  # Below this the level is scored 0 progress (avoids amplifying rounding noise).
+  progress_proxy_min_range: 0.05
+  # Reward and all *_adj metrics are centred / z-scored within level against this reference population.
+  #   null                -> all episodes pooled (default)
+  #   [random_baseline]   -> only these agent_name values (recommended once a
+  #                          random / untrained baseline agent exists)
+  reference_agents: null
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+# Raw, directly interpretable run-level metrics shown in the descriptive table.
+# (They depend on which levels the run played; do not test them across unbalanced designs.)
+descriptive_metrics: [clear_rate, death_rate, timeout_rate, progress_mean, log_steps, coin_rate, norm_reward]
+
+# Headline metrics that are TESTED between groups. Level-adjusted (`*_adj`) so that training-set
+# composition cannot masquerade as an agent effect. Kept short on purpose: fewer tests, less multiplicity.
+primary_metrics: [norm_reward, progress_adj, death_adj, clear_adj, log_steps_adj]
+
+# Behavioural fingerprint of a run, used for the pattern analysis (all level-adjusted).
+fingerprint_features:
+  - clear_adj
+  - death_adj
+  - timeout_adj
+  - progress_adj
+  - log_steps_adj
+  - coins_adj
+  - norm_reward
+  - specialisation        # spread of relative progress across levels: generalist vs specialist
+  - learn_delta_reward    # improvement during training (last quarter minus first quarter)
+
+# Additional per-episode fields to pull from the JSON payload. They become
+# columns, are averaged into run-level cells, and can be listed in
+# primary_metrics / fingerprint_features. Example (once the logger fills it in):
+#   jump_rate: "$.env_performance.player_behavior_metrics.jump_rate"
+extra_episode_fields: {}
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+n_bootstrap: 2000          # cluster bootstrap (resampling runs) for CIs
+n_permutations: 4999       # PERMANOVA
+decode_permutations: 200   # family-decodability permutation test
+curve:
+  x: env_steps_end         # env_steps_end | episode_index
+  window: 10
+  grid_points: 40
+mixed_model:
+  enabled: true
+  # episode-level model with a random intercept per run
+  formula: "norm_reward ~ C({group})"
+  max_rows_per_run: 300
+schema_census_rows: 2000   # payloads sampled to detect schema drift

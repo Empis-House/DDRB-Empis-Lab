@@ -221,7 +221,7 @@ class BenchmarkProtocolWrapper(gym.Wrapper):
                 "steps": self._steps,
                 "coins": self._coins,
                 "max_x": float(self._max_progress),
-                "max_progress_tiles": float(self._max_progress),
+                "progress_max_tiles": float(self._max_progress),
                 "won": won,
                 "died": died,
                 "termination_reason": (
