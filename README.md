@@ -273,9 +273,9 @@ The four `*_experiment_workflow.ipynb` notebooks share `mario_rl_env/experiments
 Example training commands:
 
 ```bash
-python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent tabular_q --episodes 200 --history-file history/tabular_q_history.json --save-agent checkpoints/tabular_q.pt
+python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent tabular_q --episodes 200 --history-file checkpoints/tabular_q_history.json --save-agent checkpoints/tabular_q.pt
 
-python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent torch_dqn --episodes 200 --obs rgb --history-file history/agent_performance_history.json --save-agent checkpoints/performance_transformer.pt
+python -m mario_rl_env.run_agent Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt --agent torch_dqn --episodes 200 --obs rgb --history-file checkpoints/agent_performance_history.json --save-agent checkpoints/performance_transformer.pt
 ```
 
 Checkpoint behavior:
@@ -302,7 +302,18 @@ Useful options:
 
 ### 4. Play as a human
 
-Standard mode on a fixed map:
+Without arguments a selector opens with the levels registered in `Super_Mario_Brothers_Maps/Domains/domains_manifest.json`. Press `I` there to start the infinite run instead (it needs the API running). Levels can also be chosen from the command line and are played in order:
+
+```bash
+python mario_rl_env/run_human.py
+python mario_rl_env/run_human.py --levels 1-1 4-2 gen_n-2_A
+python mario_rl_env/run_human.py --domain underground
+python mario_rl_env/run_human.py --list-levels
+```
+
+Clearing a level leads to the next one without spending a life. The clock starts at 300 s per selected level and stops while a menu is open.
+
+Any other fixed map:
 
 ```bash
 python mario_rl_env/run_human.py Super_Mario_Brothers_Maps/generated_levels/Performance_opt=0.1.txt
@@ -313,6 +324,14 @@ Infinite mode backed by the API:
 ```bash
 python mario_rl_env/run_human.py --infinite --api-url http://127.0.0.1:8000
 ```
+
+While the first worlds are generated, survival mode opens a warm-up arena. Kills raise a combo that brings more enemies and rewards; coins (+1 s) and mushrooms (+5 s) become extra time for the match. Nothing kills Mario there: a hit that would, or a fall, resets the combo and takes 10 s off the 60 s counter. Once the world is ready, press `Enter` to move on or keep collecting until the counter ends. If the counter ends first, Big Mario waits in a joke map until the world is ready. The maps are in `Super_Mario_Brothers_Maps/Warmup/` and the rules in `mario_rl_env/warmup.py`.
+
+Each difficulty is generated from its own 5 original levels (`--examples-per-world`, 0 uses all of them in every world). They follow the order of the original game, from the first worlds (1-1 to 3-1) at alpha 0 to the last ones (6-1 to 8-1) at alpha 1, shown as 10 on screen, and neighbouring difficulties share most of their examples.
+
+Red and blue pipes lead to an easier or harder world. The worlds behind them are prepared while you play, Mario keeps his power and counters, and the match clock stops during the trip. If the next world is still being generated, wait inside the pipe or press jump to come back out.
+
+Every survival run is saved in `history/human_time_trial_ranking.json`, which holds one ranking per level selection, one per map file and one for infinite mode. Level selections rank by levels cleared, then distance into the next level, then time; the others by survival time. `history/` also keeps the metrics and replay of the last human run, and nothing else writes there.
 
 Controls:
 
@@ -371,8 +390,8 @@ Use this when you want to quantify how far generated levels drift from the origi
 
 ## Outputs and artifacts
 
-- `checkpoints/`: saved trainable-agent checkpoints
-- `history/`: training histories and reports
+- `checkpoints/`: saved trainable-agent checkpoints and training histories
+- `history/`: human play only (ranking, metrics and replay of the last run)
 - `world_generation/instances/`: persisted generation-instance state
 - `results.json`: generated experiment output used by local analysis
 

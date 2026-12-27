@@ -38,13 +38,15 @@ try:
         COL_MUSHROOM,
         COL_PIPE_DARK, COL_PIPE_LITE, COL_PIPE_RED_DARK, COL_PIPE_RED_LITE,
         COL_PIPE_BLUE_DARK, COL_PIPE_BLUE_LITE, COL_MARIO, COL_MARIO_BIG,
-        COL_GOOMBA, COL_GOOMBA_DEAD, COL_HUD_BG, COL_WHITE, COL_YELLOW, COL_RED,
+        COL_GOOMBA, COL_GOOMBA_DEAD, COL_HUD_BG, COL_WHITE,
     )
     from .tilemap import TileMap, TileType
     from .entities import (
         Mario, Mushroom, FlyingKoopa, MarioState, GoombaState, KoopaState,
     )
     from .game_state import GameState
+    if _PYGAME_AVAILABLE:
+        from . import ui
 except ImportError:
     from constants import (
         TILE_SIZE, SCREEN_W, SCREEN_H, SCREEN_TILES_W, SCREEN_TILES_H,
@@ -53,13 +55,15 @@ except ImportError:
         COL_MUSHROOM,
         COL_PIPE_DARK, COL_PIPE_LITE, COL_PIPE_RED_DARK, COL_PIPE_RED_LITE,
         COL_PIPE_BLUE_DARK, COL_PIPE_BLUE_LITE, COL_MARIO, COL_MARIO_BIG,
-        COL_GOOMBA, COL_GOOMBA_DEAD, COL_HUD_BG, COL_WHITE, COL_YELLOW, COL_RED,
+        COL_GOOMBA, COL_GOOMBA_DEAD, COL_HUD_BG, COL_WHITE,
     )
     from tilemap import TileMap, TileType
     from entities import (
         Mario, Mushroom, FlyingKoopa, MarioState, GoombaState, KoopaState,
     )
     from game_state import GameState
+    if _PYGAME_AVAILABLE:
+        import ui
 
 
 # ── Tile colour lookup ────────────────────────────────────────────────────────
@@ -184,17 +188,16 @@ class Renderer:
         self.headless = headless
         self._surface: Optional["pygame.Surface"] = None
         self._screen:  Optional["pygame.Surface"] = None
-        self._font:    Optional["pygame.font.Font"] = None
-        self._font_small: Optional["pygame.font.Font"] = None
-        self._font_overlay: Optional["pygame.font.Font"] = None
         self._clock    = None
         self._window_scale: float = 1.7
-        self._hud_margin: int = 8
-        self._hud_height: int = 56
-        self._game_view_size: Tuple[int, int] = (SCREEN_W, SCREEN_H)
+        self._hud_height: int = 72
+        self.show_debug = True      # physics, reward and diagnostics over the game
+        self.show_progress = True   # meaningless when the level keeps growing
         self._last_gs: Optional[GameState] = None
         self._hud_extra_line: str = ""
         self._overlay_box_lines: List[str] = []
+        self._overlay_alert = False
+        self._pipe_effect: Optional[Tuple[float, float, List[str]]] = None
         self._initialised = False
         self._sprites = _SpriteLoader()
         self._use_sprites = True
@@ -206,12 +209,30 @@ class Renderer:
         self._tile_stamps: Dict[int, "pygame.Surface"] = {}
 
     def set_hud_extra_line(self, text: str) -> None:
-        """Set optional HUD line for caller-provided runtime diagnostics."""
+        """Set optional line of caller-provided diagnostics (see ``show_debug``)."""
         self._hud_extra_line = str(text or "")
 
     def set_overlay_box_lines(self, lines: List[str]) -> None:
-        """Set top-right in-game overlay text lines."""
+        """
+        Set top-right in-game overlay text lines. "NAME  value" (two spaces, no colon
+        in the name) is shown as a counter, a first line without value as a heading
+        and the rest as notes.
+        """
         self._overlay_box_lines = [str(line) for line in (lines or []) if str(line).strip()]
+
+    def set_overlay_alert(self, alert: bool) -> None:
+        """Turn the first overlay line red, e.g. when the time is running out."""
+        self._overlay_alert = bool(alert)
+
+    def set_pipe_effect(self, effect: Optional[Tuple[float, float, List[str]]]) -> None:
+        """
+        Set the pipe-travel effect: (sink, view, lines), or None for no effect.
+
+        ``sink`` is how deep Mario is in the pipe below him and ``view`` how open
+        the circular view around him is, both in [0, 1]. ``lines`` are centred
+        on the screen. Agent observations never show it.
+        """
+        self._pipe_effect = effect
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -231,7 +252,12 @@ class Renderer:
         if not self.headless:
             window_w = max(1, int(SCREEN_W * self._window_scale))
             game_h = max(1, int(SCREEN_H * self._window_scale))
-            window_h = game_h + self._hud_margin + self._hud_height + self._hud_margin
+            # Leave room for the title bar and the taskbar on small desktops.
+            desktop_w, desktop_h = pygame.display.get_desktop_sizes()[0]
+            room = min(1.0, desktop_w / window_w,
+                       max(1, desktop_h - 100 - self._hud_height) / game_h)
+            window_w, game_h = int(window_w * room), int(game_h * room)
+            window_h = game_h + self._hud_height
             self._screen = pygame.display.set_mode((window_w, window_h), pygame.RESIZABLE)
             pygame.display.set_caption("Mario RL")
         self._surface = pygame.Surface((SCREEN_W, SCREEN_H))
@@ -239,11 +265,6 @@ class Renderer:
         self._obs_surface = pygame.image.frombuffer(
             self._obs_pixels, (SCREEN_W, SCREEN_H), "RGB"
         )
-        # Fonts are shared process-wide: each Font(None, ...) holds an open file
-        # handle, so creating them per renderer leaks descriptors over long runs.
-        self._font = _shared_font(15, bold=True)
-        self._font_small = _shared_font(13)
-        self._font_overlay = _shared_font(18, bold=True)
         self._clock = pygame.time.Clock()
         _init_tile_sprite_map()
         self._initialised = True
@@ -260,9 +281,6 @@ class Renderer:
         self._obs_surface = None
         self._obs_pixels = None
         self._tile_stamps.clear()
-        self._font = None
-        self._font_small = None
-        self._font_overlay = None
         self._clock = None
 
     # ── Main draw entry ───────────────────────────────────────────────────────
@@ -273,6 +291,8 @@ class Renderer:
             self.init()
 
         self._draw_scene(self._surface, gs)
+        if self._pipe_effect is not None:
+            self._draw_pipe_view(self._surface, gs)
         self._last_gs = gs
 
     def get_observation_array(
@@ -310,46 +330,70 @@ class Renderer:
         self._draw_goombas(surf, gs.goombas, cam_x)
         self._draw_contextual_enemies(surf, gs, cam_x)
         self._draw_mushrooms(surf, gs.mushrooms, cam_x)
-        self._draw_mario(surf, gs.mario, cam_x, gs.step_count)
+        if self._pipe_effect is not None and self._use_sprites:
+            # Cut at his feet, so he goes down inside the pipe and not over it.
+            surf.set_clip(pygame.Rect(0, 0, SCREEN_W, int(gs.mario.y) + gs.mario.h))
+            self._draw_mario(surf, gs.mario, cam_x, gs.step_count, self._pipe_effect[0])
+            surf.set_clip(None)
+        else:
+            self._draw_mario(surf, gs.mario, cam_x, gs.step_count)
+
+    def _draw_pipe_view(self, surf: "pygame.Surface", gs: GameState) -> None:
+        _, view, lines = self._pipe_effect
+        if view < 1.0:
+            hole = (255, 0, 255)
+            mask = pygame.Surface((SCREEN_W, SCREEN_H))
+            mask.set_colorkey(hole)
+            cx, cy = int(gs.mario.cx) - gs.cam_x, int(gs.mario.cy)
+            reach = np.hypot(max(cx, SCREEN_W - cx), max(cy, SCREEN_H - cy))
+            radius = int(view * reach)
+            if radius > 0:
+                pygame.draw.circle(mask, hole, (cx, cy), radius)
+            surf.blit(mask, (0, 0))
+        font = _shared_font(48, bold=True)
+        labels = [font.render(line, True, COL_WHITE) for line in lines]
+        y = (SCREEN_H - sum(label.get_height() + 8 for label in labels)) // 2
+        for label in labels:
+            surf.blit(label, ((SCREEN_W - label.get_width()) // 2, y))
+            y += label.get_height() + 8
 
     def flip(self, fps: int = 60) -> None:
         """Blit surface → screen and tick clock."""
         if not self._initialised or not _PYGAME_AVAILABLE or not pygame.get_init():
             return
         if not self.headless and self._screen is not None:
-            screen_w, screen_h = self._screen.get_size()
-            game_h = max(1, screen_h - (self._hud_margin + self._hud_height + self._hud_margin))
-            game_area = pygame.Rect(0, 0, screen_w, game_h)
-
-            # Use fit-downscale when window is smaller than native resolution.
-            # Otherwise, use integer upscaling to keep pixel-art edges crisp.
-            if game_area.width < SCREEN_W or game_area.height < SCREEN_H:
-                fit_scale = min(game_area.width / SCREEN_W, game_area.height / SCREEN_H)
-                target_w = max(1, int(SCREEN_W * fit_scale))
-                target_h = max(1, int(SCREEN_H * fit_scale))
-            else:
-                scale_x = max(1, game_area.width // SCREEN_W)
-                scale_y = max(1, game_area.height // SCREEN_H)
-                pixel_scale = max(1, min(scale_x, scale_y))
-                target_w = SCREEN_W * pixel_scale
-                target_h = SCREEN_H * pixel_scale
-            self._game_view_size = (target_w, target_h)
-
-            self._screen.fill((0, 0, 0), game_area)
-            if (target_w, target_h) == (SCREEN_W, SCREEN_H):
-                scaled = self._surface
-            else:
-                scaled = pygame.transform.scale(self._surface, (target_w, target_h))
-
-            dest_x = (game_area.width - target_w) // 2
-            dest_y = (game_area.height - target_h) // 2
-            self._screen.blit(scaled, (dest_x, dest_y))
-
-            self._draw_overlay_box(self._screen)
-            self._draw_hud_panel(self._screen)
+            self.compose()
             pygame.display.flip()
         if self._clock:
             self._clock.tick(fps)
+
+    def compose(self, overlay: bool = True) -> None:
+        """
+        Lay out the last drawn frame and the HUD on the window, without showing it.
+        Menus leave out the boxes that go over the game.
+        """
+        screen_w, screen_h = self._screen.get_size()
+        game_h = max(1, screen_h - self._hud_height)
+
+        # Use fit-downscale when window is smaller than native resolution.
+        # Otherwise, use integer upscaling to keep pixel-art edges crisp.
+        scale = min(screen_w / SCREEN_W, game_h / SCREEN_H)
+        if scale >= 1.0:
+            scale = int(scale)
+        size = (max(1, int(SCREEN_W * scale)), max(1, int(SCREEN_H * scale)))
+        frame = self._surface
+        if size != frame.get_size():
+            frame = pygame.transform.scale(frame, size)
+
+        self._screen.fill((0, 0, 0))
+        view = frame.get_rect(center=(screen_w // 2, game_h // 2))
+        self._screen.blit(frame, view)
+
+        if overlay:
+            self._draw_overlay_box(self._screen, view)
+        if overlay and self.show_debug:
+            self._draw_debug_box(self._screen, view)
+        self._draw_hud_panel(self._screen, pygame.Rect(0, game_h, screen_w, self._hud_height))
 
     def get_rgb_array(
         self, target_size: Optional[Tuple[int, int]] = None
@@ -492,16 +536,18 @@ class Renderer:
     # ── Mario drawing ─────────────────────────────────────────────────────────
 
     def _draw_mario(self, surf: "pygame.Surface",
-                    mario: Mario, cam_x: int, step: int) -> None:
+                    mario: Mario, cam_x: int, step: int,
+                    sink: Optional[float] = None) -> None:
         if mario.state == MarioState.DEAD:
             if (step // 4) % 2 == 0:
                 return
-        if mario.invincible_frames > 0 and (step // 3) % 2 == 0:
+        # During a pipe effect ``step`` stands still, so blinking could hide him.
+        if sink is None and mario.invincible_frames > 0 and (step // 3) % 2 == 0:
             return
 
-        rx = int(mario.x) - cam_x
-        ry = int(mario.y)
         w, h = mario.w, mario.h
+        rx = int(mario.x) - cam_x
+        ry = int(mario.y) + int((sink or 0.0) * h)
 
         # ── pick sprite name ──
         if mario.state == MarioState.DEAD:
@@ -682,96 +728,97 @@ class Renderer:
 
     # ── HUD ───────────────────────────────────────────────────────────────────
 
-    def _draw_overlay_box(self, screen: "pygame.Surface") -> None:
-        if not self._overlay_box_lines:
+    def _draw_overlay_box(self, screen: "pygame.Surface", view: "pygame.Rect") -> None:
+        rows = []  # (name, value, size, colour)
+        for i, line in enumerate(self._overlay_box_lines[:6]):
+            name, _, value = line.partition("  ")
+            if value and ":" not in name:
+                alert = self._overlay_alert and i == 0
+                rows.append((name, value.strip(), 22, ui.RED if alert else ui.TEXT))
+            elif i == 0:
+                rows.append((line, "", 16, ui.ACCENT))
+            else:
+                rows.append((line, "", 14, ui.MUTED))
+        if not rows:
             return
 
-        font = self._font_overlay or self._font
-        if font is None:
-            return
+        widths = [
+            ui.font(15).size(name)[0] + 16 + ui.font(size, True).size(value)[0] if value
+            else ui.font(size, size > 14).size(name)[0]
+            for name, value, size, _ in rows
+        ]
+        pad = 14
+        # Rounded up, so the box does not shiver while the clock runs.
+        width = -(-(max(widths) + 2 * pad) // 20) * 20
+        height = sum(size + 10 for _, _, size, _ in rows) + 2 * pad - 6
+        rect = pygame.Rect(0, 0, width, height)
+        rect.topright = (view.right - 12, view.y + 12)
+        ui.box(screen, rect, ui.BG, ui.RED if self._overlay_alert else ui.LINE, alpha=215)
 
-        screen_w, _ = screen.get_size()
-        game_h = self._game_view_size[1]
-        pad = 12
+        y = rect.y + pad
+        for name, value, size, color in rows:
+            middle = y + size // 2
+            if value:
+                ui.text(screen, name, (rect.x + pad, middle), 15, ui.MUTED, anchor="midleft")
+                ui.text(screen, value, (rect.right - pad, middle), size, color, True, "midright")
+            else:
+                ui.text(screen, name, (rect.x + pad, middle), size, color, size > 14, "midleft")
+            y += size + 10
 
-        labels = [font.render(line, True, COL_WHITE) for line in self._overlay_box_lines[:6]]
-        if not labels:
-            return
-
-        text_h = sum(lbl.get_height() for lbl in labels)
-        line_gap = 6
-        box_h = text_h + line_gap * (len(labels) - 1) + 2 * pad
-        box_w = max(lbl.get_width() for lbl in labels) + 2 * pad
-
-        x = max(8, screen_w - box_w - 12)
-        y = 12
-
-        # Keep box inside game viewport (above bottom HUD panel).
-        if y + box_h > game_h - 8:
-            y = max(8, game_h - box_h - 8)
-
-        rect = pygame.Rect(x, y, box_w, box_h)
-        pygame.draw.rect(screen, (18, 20, 34), rect, border_radius=8)
-        pygame.draw.rect(screen, (230, 235, 255), rect, width=2, border_radius=8)
-
-        cursor_y = y + pad
-        for label in labels:
-            screen.blit(label, (x + pad, cursor_y))
-            cursor_y += label.get_height() + line_gap
-
-    def _draw_hud_panel(self, screen: "pygame.Surface") -> None:
+    def _draw_debug_box(self, screen: "pygame.Surface", view: "pygame.Rect") -> None:
         gs = self._last_gs
         if gs is None:
             return
+        m = gs.mario
+        lines = [
+            f"X {int(m.x):05d}  Y {int(m.y):03d}  VX {m.vx:+5.2f}  VY {m.vy:+6.2f}  GROUND {int(m.on_ground)}",
+            f"STEP {gs.step_count:05d}  GOOMBAS {len(gs.goombas):02d}  REWARD {gs.total_reward:+8.2f}",
+        ]
+        if self._hud_extra_line:
+            lines.append(self._hud_extra_line)
+        rect = pygame.Rect(view.x + 12, view.y + 12,
+                           max(ui.font(14).size(line)[0] for line in lines) + 24, 20 * len(lines) + 16)
+        ui.box(screen, rect, ui.BG, None, radius=8, alpha=190)
+        for i, line in enumerate(lines):
+            ui.text(screen, line, (rect.x + 12, rect.y + 9 + 20 * i), 14, ui.ACCENT)
 
-        screen_w, _ = screen.get_size()
-        game_h = self._game_view_size[1]
-        panel_x = self._hud_margin
-        panel_y = game_h + self._hud_margin
-        panel_w = max(1, screen_w - 2 * self._hud_margin)
-        panel_h = self._hud_height
-
-        panel_rect = pygame.Rect(panel_x, panel_y, panel_w, panel_h)
-        pygame.draw.rect(screen, (8, 16, 28), panel_rect, border_radius=8)
-        pygame.draw.rect(screen, (130, 205, 255), panel_rect, width=2, border_radius=8)
+    def _draw_hud_panel(self, screen: "pygame.Surface", panel: "pygame.Rect") -> None:
+        gs = self._last_gs
+        if gs is None:
+            return
+        pygame.draw.rect(screen, ui.BG, panel)
+        pygame.draw.line(screen, ui.LINE, panel.topleft, panel.topright, 2)
 
         m = gs.mario
-        level_goal_x = max(1, (gs.tilemap.width - 4) * TILE_SIZE)
-        progress_pct = max(0.0, min(100.0, (m.x / level_goal_x) * 100.0))
+        stats = [
+            ("SCORE", f"{m.score:06d}", ui.TEXT),
+            ("COINS", f"{m.coins:02d}", ui.ACCENT),
+            ("KILLS", f"{m.kills:02d}", ui.TEXT),
+            ("MARIO", m.state.name, ui.GREEN if m.state == MarioState.BIG else ui.TEXT),
+            ("DISTANCE", f"{max(0, int(m.x // TILE_SIZE))}", ui.TEXT),
+        ]
+        x, gap = panel.x + 20, 36 if panel.w >= 900 else 18
+        for name, value, color in stats:
+            width = max(ui.font(14).size(name)[0], ui.font(26, True).size(value)[0])
+            if x + width > panel.right - 20:
+                return
+            ui.text(screen, name, (x, panel.y + 12), 14, ui.MUTED)
+            ui.text(screen, value, (x, panel.y + 32), 26, color, True)
+            # The columns keep their place while the numbers grow.
+            x += max(width, 90 if panel.w >= 900 else 0) + gap
 
-        header = self._font.render("MARIO", True, (255, 225, 120))
-        score_label = self._font_small.render(f"SCORE {m.score:06d}", True, COL_WHITE)
-        coin_label = self._font_small.render(f"COINS {m.coins:02d}", True, (255, 236, 150))
-        world_label = self._font_small.render(f"WORLD {max(1, int(m.x // TILE_SIZE) + 1):02d}", True, COL_WHITE)
-        status_label = self._font_small.render(f"STATE {m.state.name}", True, (180, 235, 255))
-        step_label = self._font_small.render(f"STEP {gs.step_count:05d}", True, (220, 236, 255))
-
-        screen.blit(header, (panel_x + 12, panel_y + 6))
-        screen.blit(score_label, (panel_x + 120, panel_y + 8))
-        screen.blit(coin_label, (panel_x + 260, panel_y + 8))
-        screen.blit(world_label, (panel_x + 370, panel_y + 8))
-        screen.blit(step_label, (panel_x + 480, panel_y + 8))
-        screen.blit(status_label, (panel_x + 620, panel_y + 8))
-
-        progress_bar_x = panel_x + 12
-        progress_bar_y = panel_y + 30
-        progress_bar_w = max(120, panel_w - 180)
-        progress_bar = pygame.Rect(progress_bar_x, progress_bar_y, progress_bar_w, 8)
-        pygame.draw.rect(screen, (30, 46, 72), progress_bar, border_radius=4)
-        fill_w = int(progress_bar_w * (progress_pct / 100.0))
-        pygame.draw.rect(screen, (120, 220, 120), pygame.Rect(progress_bar_x, progress_bar_y, fill_w, 8), border_radius=4)
-
-        line_2 = (
-            f"X:{int(m.x):04d}  Y:{int(m.y):03d}  VX:{m.vx:+5.2f}  VY:{m.vy:+6.2f}  "
-            f"G:{int(m.on_ground)}  GOOMBAS:{len(gs.goombas):02d}  "
-            f"R:{gs.total_reward:+8.2f}  PROG:{progress_pct:5.1f}%"
-        )
-        label_2 = self._font_small.render(line_2, True, COL_YELLOW)
-        screen.blit(label_2, (panel_x + 12, panel_y + 42))
-
-        if self._hud_extra_line:
-            extra = self._font_small.render(self._hud_extra_line, True, COL_WHITE)
-            screen.blit(extra, (panel_x + 12, panel_y + 58))
+        bar = pygame.Rect(x, panel.y + 40, panel.right - 20 - x, 12)
+        if not self.show_progress or bar.w < 120:
+            return
+        goal_x = max(1, (gs.tilemap.width - 4) * TILE_SIZE)
+        progress = max(0.0, min(1.0, m.x / goal_x))
+        ui.text(screen, "PROGRESS", (bar.x, panel.y + 12), 14, ui.MUTED)
+        ui.text(screen, f"{progress * 100:.0f}%", (bar.right, panel.y + 12), 14, ui.TEXT, anchor="topright")
+        pygame.draw.rect(screen, ui.PANEL, bar, border_radius=6)
+        filled = bar.copy()
+        filled.w = int(bar.w * progress)
+        if filled.w:
+            pygame.draw.rect(screen, ui.GREEN, filled, border_radius=6)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

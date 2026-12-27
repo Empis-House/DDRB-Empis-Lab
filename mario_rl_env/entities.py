@@ -14,13 +14,13 @@ try:
     from .constants import (
         MARIO_W, MARIO_H, MARIO_H_BIG, GOOMBA_W, GOOMBA_H, KOOPA_W, KOOPA_H,
         PIRANHA_W, PIRANHA_H, BULLET_BILL_W, BULLET_BILL_H,
-        MUSHROOM_W, MUSHROOM_H,
+        MUSHROOM_W, MUSHROOM_H, TILE_SIZE,
     )
 except ImportError:
     from constants import (
         MARIO_W, MARIO_H, MARIO_H_BIG, GOOMBA_W, GOOMBA_H, KOOPA_W, KOOPA_H,
         PIRANHA_W, PIRANHA_H, BULLET_BILL_W, BULLET_BILL_H,
-        MUSHROOM_W, MUSHROOM_H,
+        MUSHROOM_W, MUSHROOM_H, TILE_SIZE,
     )
 
 # Hitbox sizes (w, h) are read many times per frame.  They are plain,
@@ -192,6 +192,18 @@ class PiranhaPlant:
 
     w = PIRANHA_W
     h = PIRANHA_H
+
+    @classmethod
+    def from_spawn(cls, col: int, row: int) -> PiranhaPlant:
+        """Build a hidden plant centred on the pipe whose right column is ``col``."""
+        hidden_y = float((row + 2) * TILE_SIZE)
+        return cls(
+            x=float(col * TILE_SIZE - PIRANHA_W / 2),
+            y=hidden_y,
+            pipe_col=col,
+            exposed_y=float(row * TILE_SIZE),
+            hidden_y=hidden_y,
+        )
 
     @property
     def cx(self) -> float:

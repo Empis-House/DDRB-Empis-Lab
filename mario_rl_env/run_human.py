@@ -8,11 +8,18 @@ Controls
     Arrow DOWN / S   →  enter rare red/blue pipe (when standing on it)
   Z / Space        →  jump
   X / Shift        →  run (hold with direction)
-  R                →  restart episode
+  R                →  restart episode (free play and menus)
+  F3               →  show / hide debug data
   Q / Esc          →  quit
+
+The menus can also be used with the mouse.
 
 Usage
 -----
+  python run_human.py                          (opens the selector: Domains levels or infinite run)
+  python run_human.py --levels 1-1 4-2 gen_n-2_A
+  python run_human.py --domain underground
+  python run_human.py --list-levels
   python run_human.py path/to/map.txt
     python run_human.py --infinite --api-url http://localhost:8000 --instance-id 1 --agent-name player1
 """
@@ -33,7 +40,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -58,6 +65,7 @@ except ImportError:
     from artifact_registry import ArtifactRegistry, DEFAULT_REGISTRY_PATH, ExecutionConfig
 
 _REGISTRY: Optional[ArtifactRegistry] = None
+_LOW_TIME_SECONDS = 15.0  # the clock turns red
 
 
 def _get_registry() -> ArtifactRegistry:
@@ -76,15 +84,246 @@ def _default_preview_map_path() -> str:
     )
 
 
+_DOMAINS_DIR = Path(__file__).resolve().parent.parent / "Super_Mario_Brothers_Maps" / "Domains"
+
+
+@dataclass(frozen=True)
+class DomainLevel:
+    """One map registered in Domains/domains_manifest.json."""
+
+    domain: str
+    filename: str
+
+    @property
+    def name(self) -> str:
+        return Path(self.filename).stem.removeprefix("mario-")
+
+    @property
+    def path(self) -> str:
+        return str(_DOMAINS_DIR / self.domain / self.filename)
+
+    @property
+    def level_id(self) -> str:
+        # Same label the agents' experiments store with each episode.
+        return f"domains:{self.domain}/{self.filename}"
+
+
+def _domain_levels() -> List[DomainLevel]:
+    manifest = json.loads((_DOMAINS_DIR / "domains_manifest.json").read_text(encoding="utf-8"))
+    return [DomainLevel(domain, name) for domain, names in manifest.items() for name in names]
+
+
+def _resolve_levels(names: List[str], domains: List[str]) -> List[DomainLevel]:
+    """Turn --levels/--domain values into levels, in the order given and without repeats."""
+    available = _domain_levels()
+    by_name = {level.name.lower(): level for level in available}
+    selected: List[DomainLevel] = []
+    for raw in (part for value in names for part in value.replace(",", " ").split()):
+        key = raw.lower().removesuffix(".txt").removeprefix("mario-")
+        if key not in by_name:
+            raise ValueError(
+                f"unknown level {raw!r}; available: {', '.join(level.name for level in available)}"
+            )
+        selected.append(by_name[key])
+    for domain in domains:
+        matches = [level for level in available if domain in ("all", level.domain)]
+        if not matches:
+            known = dict.fromkeys(level.domain for level in available)
+            raise ValueError(f"unknown domain {domain!r}; available: all, {', '.join(known)}")
+        selected.extend(matches)
+    return list(dict.fromkeys(selected))
+
+
+def _level_preview(level: DomainLevel, width: int, height: int) -> Any:
+    """Miniature of the whole map, as large as fits in the given size."""
+    import pygame
+    from constants import COL_SKY
+    from renderer import TILE_COLORS
+    from tilemap import TileType, parse_tilemap
+
+    tiles = parse_tilemap(level.path).tiles
+    rows, cols = tiles.shape
+    image = pygame.Surface((cols, rows))
+    image.fill(COL_SKY)
+    for row, col in zip(*tiles.nonzero()):
+        image.set_at((int(col), int(row)), TILE_COLORS.get(TileType(int(tiles[row, col])), COL_SKY))
+    scale = min(width / cols, height / rows)
+    return pygame.transform.scale(image, (max(1, int(cols * scale)), max(1, int(rows * scale))))
+
+
+def _select_levels_ui(levels: List[DomainLevel]) -> Optional[List[DomainLevel]]:
+    """Let the player tick levels in a window. Returns [] for the infinite run, None on quit."""
+    try:
+        import pygame
+    except ImportError:
+        print("pygame is required.  Install with: pip install pygame")
+        sys.exit(1)
+    import ui
+
+    domains = list(dict.fromkeys(level.domain for level in levels))
+    columns = [[level for level in levels if level.domain == domain] for domain in domains]
+    margin, gap, row_height, top = 28, 16, 42, 150
+    column_width = max(270, (900 - 2 * margin - gap * (len(columns) - 1)) // len(columns))
+    width = 2 * margin + column_width * len(columns) + gap * (len(columns) - 1)
+    list_bottom = top + row_height * max(len(column) for column in columns)
+    preview = pygame.Rect(margin, list_bottom + 26, width - 2 * margin, 118)
+    footer = preview.bottom + 18
+    height = footer + 48 + 58
+
+    headers = [
+        pygame.Rect(margin + c * (column_width + gap), top - 42, column_width, 34)
+        for c in range(len(columns))
+    ]
+    rows = {
+        (c, r): pygame.Rect(headers[c].x, top + r * row_height, column_width, row_height - 6)
+        for c, column in enumerate(columns) for r in range(len(column))
+    }
+    all_button = pygame.Rect(width - margin - 170, 26, 170, 40)
+    quit_button = pygame.Rect(margin, footer, 130, 46)
+    infinite_button = pygame.Rect(quit_button.right + 14, footer, 230, 46)
+    play_button = pygame.Rect(width - margin - 250, footer, 250, 46)
+
+    pygame.init()
+    try:
+        screen = pygame.display.set_mode((width, height))
+        pygame.display.set_caption("Mario RL - Select levels")
+        clock = pygame.time.Clock()
+        chosen: set[DomainLevel] = set()
+        previews: Dict[DomainLevel, Any] = {}
+        col = row = 0
+
+        def toggle(group: List[DomainLevel]) -> None:
+            if chosen.issuperset(group):
+                chosen.difference_update(group)
+            else:
+                chosen.update(group)
+
+        def picked() -> List[DomainLevel]:
+            return [level for level in levels if level in chosen] or [columns[col][row]]
+
+        while True:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    return None
+                if event.type == pygame.MOUSEMOTION:
+                    col, row = next(
+                        (cell for cell, rect in rows.items() if rect.collidepoint(event.pos)),
+                        (col, row),
+                    )
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if quit_button.collidepoint(event.pos):
+                        return None
+                    if infinite_button.collidepoint(event.pos):
+                        return []
+                    if play_button.collidepoint(event.pos):
+                        return picked()
+                    if all_button.collidepoint(event.pos):
+                        toggle(levels)
+                    for c, header in enumerate(headers):
+                        if header.collidepoint(event.pos):
+                            toggle(columns[c])
+                    for (c, r), rect in rows.items():
+                        if rect.collidepoint(event.pos):
+                            col, row = c, r
+                            toggle([columns[c][r]])
+                if event.type != pygame.KEYDOWN:
+                    continue
+                if event.key in (pygame.K_q, pygame.K_ESCAPE):
+                    return None
+                if event.key == pygame.K_i:
+                    return []
+                if event.key == pygame.K_RETURN:
+                    return picked()
+                if event.key == pygame.K_RIGHT:
+                    col = (col + 1) % len(columns)
+                elif event.key == pygame.K_LEFT:
+                    col = (col - 1) % len(columns)
+                elif event.key == pygame.K_DOWN:
+                    row += 1
+                elif event.key == pygame.K_UP:
+                    row -= 1
+                elif event.key == pygame.K_SPACE:
+                    toggle([columns[col][row]])
+                elif event.key == pygame.K_d:
+                    toggle(columns[col])
+                elif event.key == pygame.K_a:
+                    toggle(levels)
+                if event.key in (pygame.K_LEFT, pygame.K_RIGHT):
+                    row = min(row, len(columns[col]) - 1)
+                else:
+                    row %= len(columns[col])
+
+            mouse = pygame.mouse.get_pos()
+            screen.fill(ui.BG)
+            ui.text(screen, "SELECT LEVELS", (margin, 20), 32, bold=True)
+            ui.text(screen, f"{len(chosen)} of {len(levels)} selected", (margin, 62), 16,
+                    ui.ACCENT if chosen else ui.MUTED)
+            ui.button(screen, all_button, "CLEAR ALL" if chosen.issuperset(levels) else "SELECT ALL",
+                      "A", hover=all_button.collidepoint(mouse))
+
+            for c, header in enumerate(headers):
+                hot = header.collidepoint(mouse)
+                ui.text(screen, domains[c].upper(), (header.x + 4, header.centery), 18,
+                        ui.TEXT if hot else ui.BLUE, True, "midleft")
+                count = sum(level in chosen for level in columns[c])
+                ui.text(screen, f"{count}/{len(columns[c])}", (header.right - 8, header.centery), 15,
+                        ui.MUTED, anchor="midright")
+            for (c, r), rect in rows.items():
+                level = columns[c][r]
+                focused, ticked = (c, r) == (col, row), level in chosen
+                ui.box(screen, rect, ui.FOCUS if focused else ui.PANEL,
+                       ui.BLUE if focused else None, radius=8)
+                check = pygame.Rect(rect.x + 11, rect.centery - 9, 18, 18)
+                ui.box(screen, check, ui.GREEN if ticked else ui.FIELD,
+                       None if ticked else ui.MUTED, radius=4)
+                if ticked:
+                    pygame.draw.lines(screen, ui.INK, False, [
+                        (check.x + 4, check.y + 9), (check.x + 8, check.y + 13), (check.x + 14, check.y + 5),
+                    ], 3)
+                ui.text(screen, level.name, (check.right + 12, rect.centery), 19,
+                        ui.GREEN if ticked else ui.TEXT, anchor="midleft", width=rect.w - 52)
+
+            level = columns[col][row]
+            if level not in previews:
+                previews[level] = _level_preview(level, preview.w - 24, preview.h - 46)
+            ui.box(screen, preview, ui.PANEL, None)
+            ui.text(screen, f"{level.name}  ({level.domain})", (preview.x + 12, preview.y + 9), 15, ui.MUTED)
+            image = previews[level]
+            screen.blit(image, image.get_rect(center=(preview.centerx, preview.y + 34 + (preview.h - 46) // 2)))
+
+            play = f"PLAY {len(chosen)} LEVELS" if len(chosen) > 1 else f"PLAY {picked()[0].name}"
+            ui.button(screen, quit_button, "QUIT", "ESC", hover=quit_button.collidepoint(mouse))
+            ui.button(screen, infinite_button, "INFINITE RUN", "I", hover=infinite_button.collidepoint(mouse))
+            ui.button(screen, play_button, play, "ENTER", True, play_button.collidepoint(mouse))
+            ui.key_hints(screen, [("ARROWS", "move"), ("SPACE", "tick"), ("D", "whole domain")],
+                         (margin, height - 38), width // 2)
+            ui.text(screen, "Infinite run needs the world generation API",
+                    (width - margin, height - 26), 14, ui.MUTED, anchor="midright")
+            pygame.display.flip()
+            clock.tick(60)
+    finally:
+        pygame.quit()
+
+
 class WorldGenerationApiClient:
     """Thin client for the world generation HTTP API used by infinite mode."""
 
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
+        self._closed = threading.Event()
+
+    def close(self) -> None:
+        """Make pending waits fail, so quitting does not hang on unfinished jobs."""
+        self._closed.set()
+
+    def _check_open(self) -> None:
+        if self._closed.is_set():
+            raise RuntimeError("World generation client was closed")
 
     def wait_until_ready(self, retries: int = 10, delay: float = 1.0) -> None:
         root_url = f"{self.base_url}/"
         for attempt in range(1, retries + 1):
+            self._check_open()
             try:
                 request = Request(root_url, headers={"Content-Type": "application/json"})
                 with urlopen(request, timeout=5) as response:
@@ -96,6 +335,7 @@ class WorldGenerationApiClient:
                 time.sleep(delay)
 
     def post(self, path: str, payload: dict) -> dict:
+        self._check_open()
         url = f"{self.base_url}{path}"
         body = json.dumps(payload).encode("utf-8")
         request = Request(url, data=body, headers={"Content-Type": "application/json"})
@@ -109,6 +349,7 @@ class WorldGenerationApiClient:
             raise RuntimeError(f"API connection failed: {exc.reason}")
 
     def get(self, path: str) -> dict:
+        self._check_open()
         url = f"{self.base_url}{path}"
         request = Request(url, headers={"Content-Type": "application/json"})
         try:
@@ -128,6 +369,7 @@ class WorldGenerationApiClient:
     ) -> dict:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
+            self._check_open()
             status = self.get(f"/jobs/{job_id}")
             job_status = str(status.get("status", "unknown"))
             if job_status in {"completed", "failed"}:
@@ -360,14 +602,20 @@ class LevelStreamBuffer:
         if not self._queue:
             self._wait_for_next()
         if not self._queue:
+            reason = self._dead_letters[-1]["reason"] if self._dead_letters else "no levels returned"
             raise RuntimeError(
-                f"No levels available for {self.agent_name} after fetch failures; "
-                f"see dead_letters() ({len(self._dead_letters)} recorded)"
+                f"No levels available for {self.agent_name} after "
+                f"{len(self._dead_letters)} fetch failure(s): {reason}"
             )
         return self._queue.popleft()["tilemap"]
 
     def dead_letters(self) -> List[Dict[str, Any]]:
         return list(self._dead_letters)
+
+    def has_ready(self) -> bool:
+        """Whether ``pop_next`` would return a level without waiting for it."""
+        self._drain_ready()
+        return bool(self._queue)
 
     def size(self) -> int:
         self._drain_ready()
@@ -381,6 +629,13 @@ class LevelStreamBuffer:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+# The camera stops at the end of the map when 19 tiles are left ahead of Mario
+# (26 on screen, 7 of them behind him), so the next chunk must be there before.
+_MIN_APPEND_TRIGGER_TILES = 22
+# Mario wins, which ends his life, 4 tiles before the end of the map.
+_LAST_TILES_TO_APPEND = 8
+
+
 @dataclass
 class InfiniteLane:
     alpha: float
@@ -388,7 +643,6 @@ class InfiniteLane:
     stream: LevelStreamBuffer
     agent_name_suffix: str
     game_state: Optional[Any] = None
-    retry_preview_state: Optional[Any] = None
     chunks_appended: int = 0
     tiles_appended: int = 0
 
@@ -444,7 +698,12 @@ def _build_stream_request_payload(
     alpha: float,
     alpha_window_size: float,
 ) -> dict:
+    from example_curriculum import DEFAULT_WINDOW, examples_for_alpha
+
     payload = dict(base_request_payload or {})
+    window = int(payload.pop("examples_per_world", DEFAULT_WINDOW))
+    if payload.get("example_code"):
+        payload["example_code"] = examples_for_alpha(payload["example_code"], alpha, window)
     payload["target_alpha"] = float(alpha)
     payload["alpha_window_size"] = max(0.0, float(alpha_window_size))
     payload["alpha_window"] = _alpha_window(alpha, alpha_window_size)
@@ -570,6 +829,11 @@ def _worldgen_hud_line(
     )
 
 
+def _human_record_path(filename: str, ranking_file: Optional[str] = None) -> str:
+    """Human metrics and replays live next to the ranking (history/ by default)."""
+    return str(Path(ranking_file or _default_time_trial_ranking_path()).with_name(filename))
+
+
 def _default_time_trial_ranking_path() -> str:
     base = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     return os.path.join(base, "history", "human_time_trial_ranking.json")
@@ -604,15 +868,51 @@ def _load_time_trial_ranking(path: str) -> Dict[str, Any]:
     }
 
 
+def _ranking_board(entry: Dict[str, Any]) -> str:
+    """Runs are only comparable with others on the same levels, so each selection is a board."""
+    mode = entry.get("mode")
+    if mode is None:
+        # Entries saved before the mode was recorded: fixed maps always started at 300 s.
+        mode = "map" if float(entry.get("initial_time_seconds", 0.0) or 0.0) == 300.0 else "infinite"
+    if mode == "infinite":
+        return "infinite"
+    return f"{mode}:{','.join(entry.get('levels') or ['unrecorded'])}"
+
+
+def _board_entries(entries: List[Dict[str, Any]], board: str) -> List[Dict[str, Any]]:
+    return [entry for entry in entries if _ranking_board(entry) == board]
+
+
 def _sorted_ranking_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order the entries of one board, best first."""
     def _score_key(entry: Dict[str, Any]) -> tuple[float, float, float, str]:
         survived = float(entry.get("survived_seconds", 0.0) or 0.0)
+        player = str(entry.get("player", ""))
+        if entry.get("mode") == "levels":
+            # Levels have an end: more cleared, then further into the next one, then faster.
+            return (
+                float(entry.get("levels_cleared", 0) or 0),
+                float(entry.get("progress_px", 0.0) or 0.0),
+                -survived,
+                player,
+            )
         bonus = float(entry.get("bonus_time_seconds", 0.0) or 0.0)
         remaining = float(entry.get("remaining_seconds", 0.0) or 0.0)
-        player = str(entry.get("player", ""))
         return (survived, bonus, remaining, player)
 
     return sorted(entries, key=_score_key, reverse=True)
+
+
+def _ranking_line(position: int, entry: Dict[str, Any]) -> str:
+    line = f"#{position} {entry.get('player', 'unknown')} "
+    if entry.get("mode") == "levels":
+        line += f"{int(entry.get('levels_cleared', 0) or 0)}/{len(entry.get('levels') or [])} levels "
+    return line + f"{float(entry.get('survived_seconds', 0.0) or 0.0):.1f}s"
+
+
+def _ranking_lines(entries: List[Dict[str, Any]]) -> List[str]:
+    ordered = _sorted_ranking_entries(entries)[:5]
+    return [_ranking_line(i, row) for i, row in enumerate(ordered, start=1)] or ["No runs logged yet"]
 
 
 def _rank_position(entries: List[Dict[str, Any]], player_name: str) -> int:
@@ -642,9 +942,14 @@ def _save_time_trial_ranking(path: str, entries: List[Dict[str, Any]]) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
+    boards = dict.fromkeys(_ranking_board(entry) for entry in entries)
     payload = {
         "updated_at": _iso_now(),
-        "entries": _sorted_ranking_entries(entries),
+        "entries": [
+            entry
+            for board in boards
+            for entry in _sorted_ranking_entries(_board_entries(entries, board))
+        ],
     }
     tmp_path = f"{path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -657,22 +962,24 @@ def _save_time_trial_ranking(path: str, entries: List[Dict[str, Any]]) -> None:
     os.replace(tmp_path, path)
 
 
-def _build_rank_preview(
-    ranking_entries: List[Dict[str, Any]],
-    candidate: Dict[str, Any],
-) -> tuple[int, int, List[Dict[str, Any]]]:
-    tagged = list(ranking_entries)
-    marker = dict(candidate)
-    marker["_candidate"] = True
-    tagged.append(marker)
-    ordered = _sorted_ranking_entries(tagged)
-    rank = 1
-    for idx, row in enumerate(ordered, start=1):
-        if row.get("_candidate"):
-            rank = idx
-            break
-    clean = [{k: v for k, v in row.items() if k != "_candidate"} for row in ordered]
-    return rank, len(clean), clean
+_CONTROLS = [
+    ("LEFT RIGHT / A D", "move"), ("Z / SPACE", "jump"), ("X / SHIFT", "run"),
+    ("DOWN / S", "crouch, pipe"), ("F3", "debug"),
+]
+
+
+def _configure_hud(env: Any, infinite_mode: bool) -> None:
+    """Players get a clean HUD; F3 brings the debug data back."""
+    renderer = getattr(env, "_renderer", None)
+    if renderer is not None:
+        renderer.show_debug = False
+        renderer.show_progress = not infinite_mode
+
+
+def _toggle_debug(env: Any) -> None:
+    renderer = getattr(env, "_renderer", None)
+    if renderer is not None:
+        renderer.show_debug = not renderer.show_debug
 
 
 def _draw_between_tries_ui(
@@ -680,123 +987,105 @@ def _draw_between_tries_ui(
     title: str,
     summary_lines: List[str],
     ranking_lines: List[str],
-    countdown_seconds: float,
     fps: int,
-    hint_text: str = "ENTER/SPACE: continue   Q/ESC: quit",
+    clock_seconds: Optional[float] = None,
     ranking_title: str = "Ranking",
+    highlight_rank: Optional[int] = None,
     editable_label: str = "",
     editable_text: str = "",
     primary_label: str = "PLAY",
     secondary_label: str = "RESTART",
-) -> None:
+    show_controls: bool = False,
+) -> Dict[str, Any]:
+    """Draw a menu over the frozen game. Returns the clickable area of each action."""
     try:
         import pygame
     except ImportError:
-        return
+        return {}
 
     renderer = getattr(env, "_renderer", None)
-    if renderer is not None:
-        try:
-            renderer.draw(env._gs)
-        except Exception:
-            pass
-    if not pygame.get_init():
-        return
-    screen = getattr(renderer, "_screen", None) if renderer is not None else None
-    if screen is None:
-        return
+    screen = getattr(renderer, "_screen", None)
+    if screen is None or not pygame.get_init():
+        return {}
+    import ui
 
+    # Everything is redrawn, or the dimming would add up frame after frame.
+    renderer.draw(env._gs)
+    renderer.compose(overlay=False)
     width, height = screen.get_size()
-    overlay = pygame.Surface((width, height), pygame.SRCALPHA)
-    overlay.fill((10, 14, 26, 160))
-    screen.blit(overlay, (0, 0))
+    dim = pygame.Surface((width, height))
+    dim.set_alpha(150)
+    screen.blit(dim, (0, 0))
 
-    panel = pygame.Rect(
-        max(16, width // 10),
-        max(16, height // 10),
-        min(width - 32, int(width * 0.74)),
-        min(height - 32, int(height * 0.74)),
-    )
-    pygame.draw.rect(screen, (18, 24, 36), panel, border_radius=18)
-    pygame.draw.rect(screen, (120, 170, 255), panel, width=2, border_radius=18)
-    pygame.draw.rect(screen, (31, 44, 72), panel.inflate(-10, -10), border_radius=14)
+    pad = 28
+    wanted_h = 420 + (90 if editable_label else 0) + (40 if show_controls else 0)
+    panel = pygame.Rect(0, 0, min(width - 24, 900), min(height - 24, wanted_h))
+    # Over the game, without covering the HUD if there is room.
+    game_h = height - renderer._hud_height
+    panel.center = (width // 2, (game_h if panel.h + 24 <= game_h else height) // 2)
+    ui.box(screen, panel, ui.BG, ui.LINE, radius=16)
+    inner = panel.inflate(-2 * pad, -2 * pad)
 
-    title_size = max(22, min(34, panel.h // 10))
-    main_size = max(16, min(22, panel.h // 16))
-    small_size = max(13, min(18, panel.h // 20))
-
-    font_title = pygame.font.SysFont("consolas", title_size, bold=True)
-    font_main = pygame.font.SysFont("consolas", main_size, bold=True)
-    font_small = pygame.font.SysFont("consolas", small_size)
-
-    y = panel.y + 18
-    title_label = font_title.render(title, True, (244, 247, 255))
-    screen.blit(title_label, (panel.x + 18, y))
-    y += title_label.get_height() + 12
-
-    timer_text = f"TIME LEFT: {_format_clock(countdown_seconds)}"
-    timer_color = (255, 118, 118) if countdown_seconds <= 15.0 else (255, 224, 120)
-    timer_label = font_main.render(timer_text, True, timer_color)
-    screen.blit(timer_label, (panel.x + 18, y))
-    y += timer_label.get_height() + 10
+    clock_w = 0
+    if clock_seconds is not None:
+        clock_w = ui.text(
+            screen, _format_clock(clock_seconds), inner.topright, 30,
+            ui.RED if clock_seconds <= _LOW_TIME_SECONDS else ui.ACCENT, True, "topright",
+        ).w + 20
+    ui.text(screen, title, inner.topleft, 34, bold=True, width=inner.w - clock_w)
+    y = inner.y + 56
 
     if editable_label:
-        editor_label = font_small.render(editable_label, True, (164, 214, 255))
-        screen.blit(editor_label, (panel.x + 18, y))
-        y += editor_label.get_height() + 6
+        ui.text(screen, editable_label, (inner.x, y), 14, ui.MUTED)
+        field = pygame.Rect(inner.x, y + 22, inner.w, 42)
+        ui.box(screen, field, ui.FIELD, ui.BLUE, radius=8)
+        written = ui.text(screen, editable_text, (field.x + 14, field.centery), 21, ui.TEXT, True,
+                          "midleft", field.w - 36)
+        if pygame.time.get_ticks() % 1000 < 600:
+            caret_x = field.x + 16 + (written.w if editable_text else 0)
+            pygame.draw.line(screen, ui.ACCENT, (caret_x, field.y + 9), (caret_x, field.bottom - 10), 2)
+        y = field.bottom + 24
 
-        input_rect = pygame.Rect(panel.x + 18, y, max(220, panel.w - 36), font_main.get_height() + 16)
-        pygame.draw.rect(screen, (10, 16, 28), input_rect, border_radius=10)
-        pygame.draw.rect(screen, (154, 199, 255), input_rect, width=2, border_radius=10)
+    buttons_y = inner.bottom - 46
+    body_bottom = buttons_y - 16
+    if show_controls:
+        body_bottom -= 36
+        ui.key_hints(screen, _CONTROLS, (inner.x, body_bottom + 6), inner.w)
 
-        shown_text = editable_text or " "
-        input_text = font_main.render(shown_text, True, (246, 248, 255))
-        screen.blit(input_text, (input_rect.x + 10, input_rect.y + 8))
+    column_w = (inner.w - 36) // 2 if ranking_lines else inner.w
+    ui.facts(screen, summary_lines, pygame.Rect(inner.x, y, column_w, body_bottom - y))
+    if ranking_lines:
+        x = inner.right - column_w
+        ui.text(screen, ranking_title.upper(), (x, y), 15, ui.BLUE, True)
+        for i, line in enumerate(ranking_lines, start=1):
+            entry = pygame.Rect(x, y + 26 + (i - 1) * 32, column_w, 28)
+            if entry.bottom > body_bottom:
+                break
+            mine = i == highlight_rank
+            ui.box(screen, entry, ui.FOCUS if mine else ui.PANEL, None, radius=6)
+            ui.text(screen, line, (entry.x + 10, entry.centery), 16,
+                    ui.ACCENT if mine else ui.TEXT, mine, "midleft", column_w - 20)
 
-        caret_x = min(input_rect.right - 12, input_rect.x + 10 + input_text.get_width() + 2)
-        pygame.draw.line(screen, (255, 235, 120), (caret_x, input_rect.y + 6), (caret_x, input_rect.bottom - 6), 2)
-        y = input_rect.bottom + 12
-
-    footer_y = panel.bottom - 52
-    line_gap = max(4, small_size // 3)
-    section_gap = max(8, small_size // 2)
-
-    available_summary_h = max(0, footer_y - 64 - y)
-    max_summary_lines = max(1, min(8, available_summary_h // max(1, font_small.get_height() + line_gap)))
-    for line in summary_lines[:max_summary_lines]:
-        screen.blit(font_small.render(line, True, (236, 240, 255)), (panel.x + 18, y))
-        y += font_small.get_height() + line_gap
-
-    if ranking_lines and y < footer_y - (font_main.get_height() + font_small.get_height() + section_gap):
-        y += section_gap
-        ranking_label = font_main.render(ranking_title, True, (170, 220, 255))
-        screen.blit(ranking_label, (panel.x + 18, y))
-        y += ranking_label.get_height() + 6
-
-        available_rank_h = max(0, footer_y - y - 12)
-        max_ranking_lines = max(1, min(5, available_rank_h // max(1, font_small.get_height() + line_gap)))
-        for line in ranking_lines[:max_ranking_lines]:
-            screen.blit(font_small.render(line, True, (214, 228, 255)), (panel.x + 18, y))
-            y += font_small.get_height() + line_gap
-
-    primary_rect = pygame.Rect(panel.right - 192, footer_y, 156, 30)
-    secondary_rect = pygame.Rect(panel.x + 18, footer_y, 146, 30)
-    pygame.draw.rect(screen, (84, 214, 132), primary_rect, border_radius=10)
-    pygame.draw.rect(screen, (91, 129, 239), secondary_rect, border_radius=10)
-    pygame.draw.rect(screen, (230, 239, 255), primary_rect, width=1, border_radius=10)
-    pygame.draw.rect(screen, (230, 239, 255), secondary_rect, width=1, border_radius=10)
-
-    primary_label_surf = font_main.render(primary_label, True, (8, 18, 24))
-    secondary_label_surf = font_main.render(secondary_label, True, (240, 244, 255))
-    screen.blit(primary_label_surf, (primary_rect.centerx - primary_label_surf.get_width() // 2, primary_rect.centery - primary_label_surf.get_height() // 2))
-    screen.blit(secondary_label_surf, (secondary_rect.centerx - secondary_label_surf.get_width() // 2, secondary_rect.centery - secondary_label_surf.get_height() // 2))
-
-    hint_label = font_small.render(hint_text, True, (245, 247, 255))
-    screen.blit(hint_label, (panel.x + 18, panel.bottom - 24))
+    button_w = min(230, (inner.w - 28) // 3)
+    buttons = {
+        "quit": pygame.Rect(inner.x, buttons_y, min(130, button_w), 46),
+        "continue": pygame.Rect(inner.right - button_w, buttons_y, button_w, 46),
+    }
+    mouse = pygame.mouse.get_pos()
+    ui.button(screen, buttons["quit"], "QUIT", "ESC", hover=buttons["quit"].collidepoint(mouse))
+    ui.button(screen, buttons["continue"], primary_label, "ENTER", True,
+              buttons["continue"].collidepoint(mouse))
+    if secondary_label:
+        rect = buttons["restart"] = pygame.Rect(
+            buttons["continue"].x - 14 - min(170, button_w), buttons_y, min(170, button_w), 46)
+        # While a name is being written, R is just a letter.
+        ui.button(screen, rect, secondary_label, "" if editable_label else "R",
+                  hover=rect.collidepoint(mouse))
 
     pygame.display.flip()
-    if renderer is not None and getattr(renderer, "_clock", None):
+    if getattr(renderer, "_clock", None):
         renderer._clock.tick(fps)
+    return buttons
 
 
 def _intermission_wait(
@@ -806,14 +1095,17 @@ def _intermission_wait(
     ranking_lines: List[str],
     timer_deadline: float,
     fps: int,
-    hint_text: str = "ENTER/SPACE: continue   Q/ESC: quit",
-    ranking_title: str = "Ranking",
+    clock_deadline: Optional[float] = None,
     editable_label: str = "",
     initial_text: str = "",
     max_text_length: int = 24,
-    primary_label: str = "PLAY",
-    secondary_label: str = "RESTART",
+    **look: Any,
 ) -> HoldHudResult:
+    """
+    Show a menu until the player chooses or ``timer_deadline`` passes. ``clock_deadline``
+    is the end of the run when its clock keeps running meanwhile; ``look`` goes to
+    ``_draw_between_tries_ui`` as it is.
+    """
     try:
         import pygame
     except ImportError:
@@ -821,55 +1113,52 @@ def _intermission_wait(
     if not pygame.get_init():
         return HoldHudResult(action="continue", text=initial_text)
 
-    current_text = str(initial_text or "")[:max(1, int(max_text_length))]
+    max_text_length = max(1, int(max_text_length))
+    current_text = str(initial_text or "")[:max_text_length]
+    buttons: Dict[str, Any] = {}
 
     while True:
-        now = time.monotonic()
-        remaining = max(0.0, timer_deadline - now)
-        if remaining <= 0.0:
+        if time.monotonic() >= timer_deadline:
             return HoldHudResult(action="timeout", text=current_text)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return HoldHudResult(action="quit", text=current_text)
-            if event.type == pygame.KEYDOWN:
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                for action, rect in buttons.items():
+                    if rect.collidepoint(event.pos):
+                        return HoldHudResult(action=action, text=current_text)
+            if event.type != pygame.KEYDOWN:
+                continue
+            if event.key == pygame.K_ESCAPE:
+                return HoldHudResult(action="quit", text=current_text)
+            if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                return HoldHudResult(action="continue", text=current_text)
+            if editable_label:
                 typed = str(getattr(event, "unicode", "") or "")
+                if event.key == pygame.K_BACKSPACE:
+                    current_text = current_text[:-1]
+                elif typed.isprintable():
+                    current_text = (current_text + typed)[:max_text_length]
+            elif event.key == pygame.K_q:
+                return HoldHudResult(action="quit", text=current_text)
+            elif event.key == pygame.K_SPACE:
+                return HoldHudResult(action="continue", text=current_text)
+            elif event.key == pygame.K_r:
+                return HoldHudResult(action="restart", text=current_text)
 
-                if editable_label:
-                    if event.key == pygame.K_RETURN:
-                        return HoldHudResult(action="continue", text=current_text)
-                    if event.key == pygame.K_BACKSPACE:
-                        current_text = current_text[:-1]
-                        continue
-                    if typed and typed.isprintable() and len(current_text) < max(1, int(max_text_length)):
-                        current_text += typed
-                        continue
-                    if event.key in (pygame.K_q, pygame.K_ESCAPE):
-                        continue
-                    if event.key == pygame.K_r:
-                        continue
-                    continue
-
-                if event.key in (pygame.K_q, pygame.K_ESCAPE):
-                    return HoldHudResult(action="quit", text=current_text)
-                if event.key in (pygame.K_RETURN, pygame.K_SPACE):
-                    return HoldHudResult(action="continue", text=current_text)
-                if event.key == pygame.K_r:
-                    return HoldHudResult(action="restart", text=current_text)
-
-        _draw_between_tries_ui(
+        buttons = _draw_between_tries_ui(
             env=env,
             title=title,
             summary_lines=summary_lines,
             ranking_lines=ranking_lines,
-            countdown_seconds=remaining,
             fps=fps,
-            hint_text=hint_text,
-            ranking_title=ranking_title,
+            clock_seconds=(
+                None if clock_deadline is None else max(0.0, clock_deadline - time.monotonic())
+            ),
             editable_label=editable_label,
             editable_text=current_text,
-            primary_label=primary_label,
-            secondary_label=secondary_label,
+            **look,
         )
 
 
@@ -879,6 +1168,20 @@ def _rename_lane_agent_names(alpha_streams: Optional[List[InfiniteLane]], player
     base_name = str(player_name or "human_player").strip() or "human_player"
     for lane in alpha_streams:
         lane.stream.agent_name = f"{base_name}{lane.agent_name_suffix}"
+
+
+def _run_in_daemon_thread(task: Callable[[], Any], name: str) -> Future:
+    """Run a task in the background without keeping the program alive for it."""
+    future: Future = Future()
+
+    def work() -> None:
+        try:
+            future.set_result(task())
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=work, name=name, daemon=True).start()
+    return future
 
 
 def _pull_next_chunk(
@@ -911,12 +1214,10 @@ def _pull_next_chunk(
 
 
 def _build_game_state_for_chunk(level_chunk: "pd.DataFrame") -> Any:
-    try:
-        from .game_state import GameState
-        from .tilemap import parse_tilemap
-    except ImportError:
-        from game_state import GameState
-        from tilemap import parse_tilemap
+    # The same modules as ``env``: the package ones would be a second copy of the
+    # classes, whose states the renderer does not recognise.
+    from game_state import GameState
+    from tilemap import parse_tilemap
 
     return GameState(tilemap_source=parse_tilemap(level_chunk).clone())
 
@@ -942,7 +1243,6 @@ def _prime_lane_state(
             rare_pipe_guarantee_window=rare_pipe_guarantee_window,
         )
     )
-    lane.retry_preview_state = copy.deepcopy(lane.game_state)
 
 
 def _save_env_to_lane(env: Any, lane: InfiniteLane) -> None:
@@ -954,62 +1254,48 @@ def _load_lane_into_env(env: Any, lane: InfiniteLane) -> int:
         raise RuntimeError(f"Lane alpha={lane.alpha:.2f} is not initialized")
     env._gs = copy.deepcopy(lane.game_state)
     env._tilemap_source = env._gs.tilemap_source.clone()
-    lane.retry_preview_state = None
     return int(env._gs.tilemap.width)
+
+
+def _try_prime_lane(lane: InfiniteLane, **rare_pipe_options: Any) -> bool:
+    """Prepare the first world of a lane if one has arrived; never waits for it."""
+    if lane.game_state is None and lane.stream.has_ready():
+        try:
+            _prime_lane_state(lane, **rare_pipe_options)
+        except RuntimeError as e:
+            print(f"  World for alpha={lane.alpha:.2f} not usable yet: {e}")
+    return lane.game_state is not None
 
 
 def _prime_preview_lanes(
     alpha_streams: Optional[List[InfiniteLane]],
     current_idx: int,
-    rare_pipe_replace_rate: float,
-    rare_pipe_blue_share: float,
-    rare_pipe_rng: random.Random,
-    rare_pipe_state: Optional[Dict[str, Any]],
-    rare_pipe_guarantee_window: int,
+    **rare_pipe_options: Any,
 ) -> None:
+    """Prepare the worlds behind the pipes, at most one per call. Cheap every frame."""
     if not alpha_streams:
         return
-    watch = [current_idx, max(0, current_idx - 1), min(len(alpha_streams) - 1, current_idx + 1)]
-    seen = set()
-    for idx in watch:
-        if idx in seen:
-            continue
-        seen.add(idx)
-        _prime_lane_state(
-            alpha_streams[idx],
-            rare_pipe_replace_rate=rare_pipe_replace_rate,
-            rare_pipe_blue_share=rare_pipe_blue_share,
-            rare_pipe_rng=rare_pipe_rng,
-            rare_pipe_state=rare_pipe_state,
-            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-        )
+    for idx in (current_idx + 1, current_idx - 1):
+        if (
+            0 <= idx < len(alpha_streams)
+            and alpha_streams[idx].game_state is None
+            and _try_prime_lane(alpha_streams[idx], **rare_pipe_options)
+        ):
+            return
 
 
-def _load_recycled_retry_preview(
-    env: Any,
+def _append_is_due(
     alpha_streams: Optional[List[InfiniteLane]],
-    current_alpha_idx: int,
-) -> tuple[bool, int]:
-    if not alpha_streams:
-        return False, current_alpha_idx
-
-    ordered_indexes = [
-        current_alpha_idx,
-        min(len(alpha_streams) - 1, current_alpha_idx + 1),
-        max(0, current_alpha_idx - 1),
-    ]
-    ordered_indexes.extend(idx for idx in range(len(alpha_streams)) if idx not in ordered_indexes)
-
-    for idx in ordered_indexes:
-        lane = alpha_streams[idx]
-        if lane.retry_preview_state is None:
-            continue
-        lane.game_state = copy.deepcopy(lane.retry_preview_state)
-        lane.retry_preview_state = None
-        _load_lane_into_env(env, lane)
-        return True, idx
-
-    return False, current_alpha_idx
+    current_idx: int,
+    remaining_tiles: int,
+    append_trigger_tiles: int,
+) -> bool:
+    """Append ahead of time, but only wait for a chunk when the map is about to end."""
+    if remaining_tiles > max(_MIN_APPEND_TRIGGER_TILES, append_trigger_tiles):
+        return False
+    if not alpha_streams or remaining_tiles <= _LAST_TILES_TO_APPEND:
+        return True
+    return alpha_streams[current_idx].stream.has_ready()
 
 
 def _schedule_alpha_refills(
@@ -1031,20 +1317,14 @@ def _append_level_to_env(env: Any, level_chunk: "pd.DataFrame") -> int:
     """Append a tile chunk and instantiate its contextual enemies and cannons."""
     import numpy as np
 
-    try:
-        from .tilemap import parse_tilemap, TileType, EnemySpawn
-        from .entities import (
-            Goomba, GreenKoopa, RedKoopa, FlyingKoopa, PiranhaPlant, CannonHead,
-        )
-        from .constants import TILE_SIZE, GOOMBA_W, KOOPA_W, PIRANHA_W
-    except ImportError:
-        from tilemap import parse_tilemap, TileType, EnemySpawn
-        from entities import (
-            Goomba, GreenKoopa, RedKoopa, FlyingKoopa, PiranhaPlant, CannonHead,
-        )
-        from constants import TILE_SIZE, GOOMBA_W, KOOPA_W, PIRANHA_W
+    from tilemap import parse_tilemap, TileType, EnemySpawn
+    from entities import (
+        Goomba, GreenKoopa, RedKoopa, FlyingKoopa, PiranhaPlant, CannonHead,
+    )
+    from constants import TILE_SIZE, GOOMBA_W, KOOPA_W
 
     gs = env._gs
+    gs.smooth_camera = True  # a late chunk must not make the view jump
     chunk_tm = parse_tilemap(level_chunk)
     current_tm = gs.tilemap
     source_tm = gs.tilemap_source
@@ -1103,15 +1383,7 @@ def _append_level_to_env(env: Any, level_chunk: "pd.DataFrame") -> int:
                     x=float(koopa_x), y=float(y), origin_y=float(y)
                 ))
         elif spawn.kind == 'piranha':
-            hidden_y = (spawn.row + 1) * TILE_SIZE
-            plant_x = x + (TILE_SIZE - PIRANHA_W) / 2
-            gs.piranha_plants.append(PiranhaPlant(
-                x=float(plant_x),
-                y=float(hidden_y),
-                pipe_col=col,
-                exposed_y=float(y),
-                hidden_y=float(hidden_y),
-            ))
+            gs.piranha_plants.append(PiranhaPlant.from_spawn(col, spawn.row))
 
     for row in range(chunk_tm.height):
         for col in range(chunk_tm.width):
@@ -1119,6 +1391,11 @@ def _append_level_to_env(env: Any, level_chunk: "pd.DataFrame") -> int:
                 gs.cannons.append(CannonHead(col + col_offset, row))
 
     return chunk_tm.width
+
+
+def _cell_grid(chunk: "pd.DataFrame") -> List[List[str]]:
+    """Read a chunk at once: scanning it cell by cell in pandas drops frames."""
+    return [[str(value).strip() for value in row] for row in chunk.values.tolist()]
 
 
 def _inject_rare_pipes(
@@ -1158,13 +1435,14 @@ def _inject_rare_pipes(
     def _cell(r: int, c: int) -> str:
         return str(chunk.iat[r, c]).strip()
 
+    cells = _cell_grid(chunk)
     candidates = []
     for row in range(h - 1):
         for col in range(w - 1):
-            if _cell(row, col) != "<" or _cell(row, col + 1) != ">":
+            if cells[row][col] != "<" or cells[row][col + 1] != ">":
                 continue
             # Only consider complete upward-pipe tops with body beneath.
-            if _cell(row + 1, col) != "[" or _cell(row + 1, col + 1) != "]":
+            if cells[row + 1][col] != "[" or cells[row + 1][col + 1] != "]":
                 continue
             candidates.append((row, col))
 
@@ -1201,15 +1479,13 @@ def _pipe_candidates(
     """Return (row, col) candidates for pipe tops with matching body below."""
     h, w = chunk.shape
 
-    def _cell(r: int, c: int) -> str:
-        return str(chunk.iat[r, c]).strip()
-
+    cells = _cell_grid(chunk)
     out: List[tuple[int, int]] = []
     for row in range(h - 1):
         for col in range(w - 1):
-            if _cell(row, col) != top_left or _cell(row, col + 1) != top_right:
+            if cells[row][col] != top_left or cells[row][col + 1] != top_right:
                 continue
-            if _cell(row + 1, col) != body_left or _cell(row + 1, col + 1) != body_right:
+            if cells[row + 1][col] != body_left or cells[row + 1][col + 1] != body_right:
                 continue
             out.append((row, col))
     return out
@@ -1237,20 +1513,18 @@ def _spawn_synthetic_rare_pipe(
     }
     replaceable = {"-", "o", "E"}
 
-    def _cell(r: int, c: int) -> str:
-        return str(chunk.iat[r, c]).strip()
-
+    cells = _cell_grid(chunk)
     candidates: List[tuple[int, int]] = []
     # support_row is the row under the pipe body.
     for support_row in range(2, h):
         top_row = support_row - 2
         body_row = support_row - 1
         for col in range(w - 1):
-            if _cell(support_row, col) not in support_tiles or _cell(support_row, col + 1) not in support_tiles:
+            if cells[support_row][col] not in support_tiles or cells[support_row][col + 1] not in support_tiles:
                 continue
-            if _cell(top_row, col) not in replaceable or _cell(top_row, col + 1) not in replaceable:
+            if cells[top_row][col] not in replaceable or cells[top_row][col + 1] not in replaceable:
                 continue
-            if _cell(body_row, col) not in replaceable or _cell(body_row, col + 1) not in replaceable:
+            if cells[body_row][col] not in replaceable or cells[body_row][col + 1] not in replaceable:
                 continue
             candidates.append((top_row, col))
 
@@ -1412,38 +1686,72 @@ def _transport_via_pipe(
     alpha_streams: Optional[List[InfiniteLane]],
     current_alpha_idx: int,
     pipe_color: str,
+    fps: int,
     rare_pipe_replace_rate: float,
     rare_pipe_blue_share: float,
     rare_pipe_rng: random.Random,
     rare_pipe_state: Dict[str, Any],
     rare_pipe_guarantee_window: int,
 ) -> tuple[bool, int]:
-    """Enter a rare red/blue pipe and transport the player to another level."""
+    """
+    Travel through a rare red/blue pipe to the neighbouring difficulty.
+
+    Not transported means that Mario came back out of the same pipe, because the
+    player did not want to wait for a world still being generated.
+    """
     if not alpha_streams:
         print(f"  → {pipe_color.title()} pipe has no stream target in standard mode")
         return False, current_alpha_idx
 
-    if pipe_color == "blue":
+    from pipe_transition import PipeTransition, carry_mario, stand_on_floor
+
+    harder = pipe_color == "blue"
+    if harder:
         target_idx = min(len(alpha_streams) - 1, current_alpha_idx + 1)
     else:
         target_idx = max(0, current_alpha_idx - 1)
 
     current_lane = alpha_streams[current_alpha_idx]
     target_lane = alpha_streams[target_idx]
-    _save_env_to_lane(env, current_lane)
-    _prime_lane_state(
-        target_lane,
-        rare_pipe_replace_rate=rare_pipe_replace_rate,
-        rare_pipe_blue_share=rare_pipe_blue_share,
-        rare_pipe_rng=rare_pipe_rng,
-        rare_pipe_state=rare_pipe_state,
-        rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-    )
-    prev_alpha = current_lane.alpha
-    target_alpha = target_lane.alpha
-    new_w = _load_lane_into_env(env, target_lane)
+    if target_lane is current_lane:
+        title = "ALREADY THE HARDEST WORLD" if harder else "ALREADY THE EASIEST WORLD"
+    else:
+        title = "HARDER WORLD" if harder else "EASIER WORLD"
+
+    def world_ready() -> bool:
+        if target_lane is current_lane or target_lane.game_state is not None:
+            return True
+        target_lane.stream.refill()
+        return _try_prime_lane(
+            target_lane,
+            rare_pipe_replace_rate=rare_pipe_replace_rate,
+            rare_pipe_blue_share=rare_pipe_blue_share,
+            rare_pipe_rng=rare_pipe_rng,
+            rare_pipe_state=rare_pipe_state,
+            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
+        )
+
+    with PipeTransition(env, fps) as transition:
+        transition.enter()
+        if not transition.wait(world_ready, [title, f"ALPHAx10  {target_lane.alpha * 10.0:0.1f}"]):
+            transition.leave(from_pipe=True)
+            return False, current_alpha_idx
+
+        _save_env_to_lane(env, current_lane)
+        rider = env._gs.mario
+        new_w = _load_lane_into_env(env, target_lane)
+        # A world left through a pipe was saved with Mario standing on that pipe.
+        from_pipe = env._gs.mario.pipe_entry_latched
+        if not from_pipe:
+            stand_on_floor(env._gs.mario)
+        carry_mario(rider, env)
+        env._gs.mario.on_ground = True
+        # Down is probably still held: only a new press may enter a pipe here.
+        env._gs.mario.previous_down = env._gs.mario.pipe_entry_latched = True
+        transition.leave(from_pipe=from_pipe)
+
     print(
-        f"  → Entered {pipe_color} pipe: alpha {prev_alpha:.2f} → {target_alpha:.2f} "
+        f"  → Entered {pipe_color} pipe: alpha {current_lane.alpha:.2f} → {target_lane.alpha:.2f} "
         f"(width={new_w})"
     )
     return True, target_idx
@@ -1464,13 +1772,14 @@ def run(
     pipe_alpha_step: float = 0.05,
     alpha_window_size: float = 0.1,
     prefetch_levels: int = 3,
-    append_trigger_tiles: int = 16,
+    append_trigger_tiles: int = 30,
     rare_pipe_replace_rate: float = 0.18,
     rare_pipe_blue_share: float = 0.05,
     rare_pipe_seed: Optional[int] = None,
     rare_pipe_guarantee_window: int = 6,
     schema_store_path: Optional[str] = None,
     save_trajectories: bool = False,
+    levels: Optional[List[DomainLevel]] = None,
 ) -> None:
     try:
         import pygame
@@ -1478,6 +1787,7 @@ def run(
         print("pygame is required.  Install with: pip install pygame")
         sys.exit(1)
 
+    from background_music import GAMEPLAY, play_music
     from env import MarioEnv
     from metrics import MetricsTracker
     from constants import TILE_SIZE
@@ -1506,6 +1816,9 @@ def run(
         "miss": {"red": 0, "blue": 0},
     }
 
+    level_idx = 0
+    if levels:
+        map_path = levels[0].path
     if not infinite_mode and map_path is None:
         raise ValueError("map_path is required when not in infinite mode")
     env = MarioEnv(
@@ -1514,6 +1827,9 @@ def run(
         render_mode="human",
         fps=fps,
     )
+    _configure_hud(env, infinite_mode)
+    if levels:
+        env.level_id = levels[0].level_id
 
     # Validate infinite mode requirements
     if infinite_mode:
@@ -1754,6 +2070,7 @@ def run(
         print("            X/Shift/Ctrl  run    R  restart   Q  quit")
         print("=" * 50)
 
+        play_music(GAMEPLAY)
         running = True
         while running:
             for event in pygame.event.get():
@@ -1762,6 +2079,8 @@ def run(
                 elif event.type == pygame.KEYDOWN:
                     if event.key in (pygame.K_q, pygame.K_ESCAPE):
                         running = False
+                    elif event.key == pygame.K_F3:
+                        _toggle_debug(env)
                     elif event.key == pygame.K_r:
                         current_episode = getattr(tracker, "_current", None)
                         if (
@@ -1783,26 +2102,7 @@ def run(
                         _start_trajectory()
                         print(f"\n[Episode {episode}] Restarted")
 
-            if hasattr(pygame, "key"):
-                keys = pygame.key.get_pressed()
-            else:
-                keys = None
-            actions = (
-                {
-                    'right': keys[pygame.K_RIGHT] or keys[pygame.K_d],
-                    'left':  keys[pygame.K_LEFT]  or keys[pygame.K_a],
-                    'down':  keys[pygame.K_DOWN]  or keys[pygame.K_s],
-                    'jump':  keys[pygame.K_z]     or keys[pygame.K_SPACE],
-                    'run': (
-                        keys[pygame.K_x] or keys[pygame.K_LSHIFT]
-                        or keys[pygame.K_RSHIFT] or keys[pygame.K_LCTRL]
-                        or keys[pygame.K_RCTRL]
-                    ),
-                }
-                if keys is not None
-                else {"right": False, "left": False, "down": False, "jump": False, "run": False}
-            )
-
+            actions = _keyboard_actions(pygame)
             action_idx = _actions_to_idx(actions)
 
             obs, reward, done, trunc, info = env.step_with_actions(actions)
@@ -1837,6 +2137,7 @@ def run(
                         alpha_streams,
                         current_alpha_idx,
                         info["pipe_entry"],
+                        fps=fps,
                         rare_pipe_replace_rate=rare_pipe_replace_rate,
                         rare_pipe_blue_share=rare_pipe_blue_share,
                         rare_pipe_rng=rare_pipe_rng,
@@ -1856,6 +2157,15 @@ def run(
                         current_idx=current_alpha_idx,
                         prefetch_levels=prefetch_levels,
                     )
+                    _prime_preview_lanes(
+                        alpha_streams=alpha_streams,
+                        current_idx=current_alpha_idx,
+                        rare_pipe_replace_rate=rare_pipe_replace_rate,
+                        rare_pipe_blue_share=rare_pipe_blue_share,
+                        rare_pipe_rng=rare_pipe_rng,
+                        rare_pipe_state=rare_pipe_state,
+                        rare_pipe_guarantee_window=rare_pipe_guarantee_window,
+                    )
                 mario = getattr(getattr(env, "_gs", None), "mario", None)
                 tilemap = getattr(getattr(env, "_gs", None), "tilemap", None)
                 mario_col = int(getattr(mario, "cx", 0) // TILE_SIZE)
@@ -1864,7 +2174,9 @@ def run(
                     if tilemap is not None
                     else append_trigger_tiles + 1
                 )
-                if remaining_tiles <= max(4, append_trigger_tiles):
+                if _append_is_due(
+                    alpha_streams, current_alpha_idx, remaining_tiles, append_trigger_tiles
+                ):
                     try:
                         if not alpha_streams:
                             raise RuntimeError("alpha streams not initialized")
@@ -1908,6 +2220,12 @@ def run(
                     # Keep the continuous world; only reset on death/truncation.
                     obs, _ = env.reset()
                     pipe_cooldown = 0
+                elif levels and ep_rec.won:
+                    level_idx = (level_idx + 1) % len(levels)
+                    obs, _ = env.reset(map_path=levels[level_idx].path)
+                    env.level_id = levels[level_idx].level_id
+                    pipe_cooldown = 0
+                    print(f"  Next level: {levels[level_idx].name}")
                 else:
                     obs, _ = env.reset()
                     pipe_cooldown = 0
@@ -1945,11 +2263,13 @@ def run(
     except (EOFError, OSError):
         save = ""
     if save == "y":
-        tracker.save_csv("metrics_human.csv")
-        tracker.save_replay("replay_human_last.json")
+        metrics_file = _human_record_path("metrics_human.csv")
+        replay_file = _human_record_path("replay_human_last.json")
+        tracker.save_csv(metrics_file)
+        tracker.save_replay(replay_file)
         registry.register(
             artifact_kind="metrics_csv",
-            artifact_path="metrics_human.csv",
+            artifact_path=metrics_file,
             case_id=case_id,
             run_id=run_id,
             agent_name=resolved_agent_name,
@@ -1957,7 +2277,7 @@ def run(
         )
         registry.register(
             artifact_kind="replay",
-            artifact_path="replay_human_last.json",
+            artifact_path=replay_file,
             case_id=case_id,
             run_id=run_id,
             agent_name=resolved_agent_name,
@@ -1988,7 +2308,7 @@ def run_survival_time_trial(
     pipe_alpha_step: float = 0.1,
     alpha_window_size: float = 0.1,
     prefetch_levels: int = 3,
-    append_trigger_tiles: int = 16,
+    append_trigger_tiles: int = 30,
     rare_pipe_replace_rate: float = 0.18,
     rare_pipe_blue_share: float = 0.05,
     rare_pipe_seed: Optional[int] = None,
@@ -1999,20 +2319,38 @@ def run_survival_time_trial(
     bonus_time_kill_seconds: float = 8.0,
     bonus_time_blue_pipe_seconds: float = 20,
     ranking_path: Optional[str] = None,
+    levels: Optional[List[DomainLevel]] = None,
 ) -> None:
+    call_args = dict(locals())  # reused as they are by "play again" and "restart"
     try:
         import pygame
     except ImportError:
         print("pygame is required.  Install with: pip install pygame")
         sys.exit(1)
 
+    from background_music import GAMEPLAY, LOADING, play_music
     from env import MarioEnv
     from metrics import MetricsTracker
     from constants import TILE_SIZE
+    from warmup import play_warmup
 
     ranking_file = ranking_path or _default_time_trial_ranking_path()
     ranking_data = _load_time_trial_ranking(ranking_file)
     ranking_entries = list(ranking_data.get("entries", []))
+
+    if infinite_mode:
+        run_mode, level_ids = "infinite", []
+    elif levels:
+        run_mode, level_ids = "levels", [level.level_id for level in levels]
+        map_path = levels[0].path
+    else:
+        run_mode = "map"
+        level_ids = [Path(map_path).name] if isinstance(map_path, (str, Path)) else []
+    board = _ranking_board({"mode": run_mode, "levels": level_ids})
+    board_lines = _ranking_lines(_board_entries(ranking_entries, board))
+    level_idx = 0
+    levels_cleared = 0
+    progress_px = 0.0
 
     initial_time_seconds = max(1.0, float(initial_time_seconds))
     lives_total = max(1, int(lives_total))
@@ -2040,6 +2378,8 @@ def run_survival_time_trial(
         "miss": {"red": 0, "blue": 0},
     }
 
+    warmup_bonus = 0.0
+
     # Open the window and reset the renderer before world-generation bootstrap.
     # This guarantees survival/freeplay UI startup is independent of API latency.
     env: Optional[MarioEnv] = None
@@ -2050,6 +2390,7 @@ def run_survival_time_trial(
             render_mode="human",
             fps=fps,
         )
+        _configure_hud(env, infinite_mode)
         env.reset()
 
     if infinite_mode:
@@ -2075,26 +2416,21 @@ def run_survival_time_trial(
             }
             pool_request_payload.setdefault("run_id", run_id)
         api_client = WorldGenerationApiClient(api_base_url)
-        print("Waiting for world generation API...")
-        try:
-            api_client.wait_until_ready()
-            print("API ready")
-        except RuntimeError as e:
-            print(f"Failed to reach API: {e}")
-            sys.exit(1)
 
-        try:
+        def build_worlds() -> List[InfiniteLane]:
+            api_client.wait_until_ready()
             if instance_id:
-                alpha_streams = _build_streams_for_provided_instance(
+                lanes = _build_streams_for_provided_instance(
                     api_client=api_client,
                     instance_id=instance_id,
                     agent_name=current_player_name,
                     request_payload=pool_request_payload,
                     alpha_schedule=normalized_alphas,
                     prefetch_levels=prefetch_levels,
+                    alpha_window_size=alpha_window_size,
                 )
             else:
-                alpha_streams = _build_alpha_streams(
+                lanes = _build_alpha_streams(
                     api_client=api_client,
                     agent_name=current_player_name,
                     base_request_payload=pool_request_payload,
@@ -2102,34 +2438,71 @@ def run_survival_time_trial(
                     prefetch_levels=prefetch_levels,
                     alpha_window_size=alpha_window_size,
                 )
-            current_alpha_idx = 0
             _prime_lane_state(
-                alpha_streams[current_alpha_idx],
+                lanes[0],
                 rare_pipe_replace_rate=rare_pipe_replace_rate,
                 rare_pipe_blue_share=rare_pipe_blue_share,
                 rare_pipe_rng=rare_pipe_rng,
                 rare_pipe_state=rare_pipe_state,
                 rare_pipe_guarantee_window=rare_pipe_guarantee_window,
             )
-            current_map = alpha_streams[current_alpha_idx].game_state.tilemap_source.clone()
-        except RuntimeError as e:
-            print(f"Failed to fetch initial level: {e}")
-            return
+            return lanes
+
+        # The player earns match time in the warm-up while the worlds are generated.
+        print("Generating the first worlds; play the warm-up meanwhile...")
+        bootstrap = _run_in_daemon_thread(build_worlds, name="worldgen-human-bootstrap")
+        play_music(LOADING)
+        try:
+            warmup = play_warmup(env, bootstrap, lambda: _keyboard_actions(pygame))
+        except BaseException:
+            api_client.close()
+            env.close()
+            raise
+        if warmup.outcome != "ready":
+            api_client.close()
+            retry = False
+            if warmup.outcome == "failed":
+                error = bootstrap.exception()
+                print(f"World generation failed: {error}")
+                retry = _intermission_wait(
+                    env=env,
+                    title="World Generation Failed",
+                    summary_lines=[str(error)[:90], f"API: {api_base_url}"],
+                    ranking_lines=[],
+                    timer_deadline=time.monotonic() + 3600.0,
+                    fps=fps,
+                    primary_label="TRY AGAIN",
+                    secondary_label="",
+                ).action in ("continue", "restart")
+            env.close()
+            registry.record_run_complete(
+                agent_name=current_player_name,
+                mode="human_play",
+                run_id=run_id,
+                case_id=case_id,
+                metrics={"outcome": f"warmup_{warmup.outcome}"},
+            )
+            return run_survival_time_trial(**call_args) if retry else None
+        alpha_streams = bootstrap.result()
+        warmup_bonus = warmup.bonus_seconds
     else:
         if map_path is None:
             raise ValueError("map_path is required when not in infinite mode")
-        initial_time_seconds = 300
+        initial_time_seconds = 300 * max(1, len(levels or []))
         current_map = map_path
 
     if env is None:
         env = MarioEnv(map_path=current_map, obs_mode="rgb", render_mode="human", fps=fps)
+        _configure_hud(env, infinite_mode)
     if infinite_mode and alpha_streams:
         _load_lane_into_env(env, alpha_streams[current_alpha_idx])
+    if levels:
+        env.level_id = levels[0].level_id
     tracker = MetricsTracker(keep_steps=True)
 
-    timer_deadline = time.monotonic() + initial_time_seconds
+    timer_deadline = time.monotonic() + initial_time_seconds + warmup_bonus
     lives_used = 0
-    bonus_time_total = 0.0
+    bonus_time_total = warmup_bonus
     coins_total = 0
     kills_total = 0
     rare_pipe_uses_total = 0
@@ -2137,9 +2510,10 @@ def run_survival_time_trial(
     tries: List[Dict[str, Any]] = []
     run_end_reason = "completed"
     restart_requested = False
+    loop_finished = False
 
     life_started_at = time.monotonic()
-    life_start_remaining = initial_time_seconds
+    life_start_remaining = initial_time_seconds + warmup_bonus
     life_coins = 0
     life_kills = 0
     life_rare_pipe_uses = 0
@@ -2149,6 +2523,29 @@ def run_survival_time_trial(
 
     last_coins = 0
     last_kills = 0
+
+    def hold(**kwargs: Any) -> HoldHudResult:
+        """Show an intermission; selected levels rank by time, so menus pause their clock."""
+        nonlocal timer_deadline
+        started = time.monotonic()
+        result = _intermission_wait(
+            env=env, timer_deadline=started + 3600.0, fps=fps, **kwargs
+        )
+        if levels:
+            timer_deadline += time.monotonic() - started
+        return result
+
+    def overlay_lines(remaining: float) -> List[str]:
+        if levels:
+            context = f"LEVEL  {levels[level_idx].name} ({level_idx + 1}/{len(levels)})"
+        else:
+            alpha = float(alpha_streams[current_alpha_idx].alpha) if alpha_streams else 0.0
+            context = f"ALPHAx10  {alpha * 10.0:0.1f}"
+        return [
+            f"TIMER  {_format_clock(remaining)}",
+            context,
+            f"LIVES  {max(0, lives_total - lives_used)}/{lives_total}",
+        ]
 
     def append_life(reason: str, status: str) -> None:
         nonlocal life_finalized
@@ -2160,6 +2557,7 @@ def run_survival_time_trial(
         tries.append(
             {
                 "try": len(tries) + 1,
+                **({"level": levels[level_idx].level_id} if levels else {}),
                 "status": status,
                 "reason": reason,
                 "survived_seconds": float(survived),
@@ -2179,9 +2577,16 @@ def run_survival_time_trial(
             "player": current_player_name,
             "timestamp": _iso_now(),
             "objective": "survive",
+            "mode": run_mode,
+            "levels": level_ids,
+            **(
+                {"levels_cleared": levels_cleared, "progress_px": float(progress_px)}
+                if levels else {}
+            ),
             "survived_seconds": float(survived),
             "initial_time_seconds": float(initial_time_seconds),
             "bonus_time_seconds": float(bonus_time_total),
+            **({"warmup_bonus_seconds": float(warmup_bonus)} if infinite_mode else {}),
             "remaining_seconds": float(remaining),
             "lives_total": int(lives_total),
             "lives_used": int(lives_used),
@@ -2195,6 +2600,11 @@ def run_survival_time_trial(
 
     try:
         obs, _ = env.reset()
+        if infinite_mode and warmup.big:
+            from physics import try_grow_mario
+
+            try_grow_mario(env._gs.mario, env._gs.tilemap)
+            obs = env._make_obs()
         tracker.new_episode()
         if infinite_mode and alpha_streams:
             _schedule_alpha_refills(
@@ -2203,20 +2613,8 @@ def run_survival_time_trial(
                 prefetch_levels=prefetch_levels,
             )
 
-        initial_alpha = 0.0
-        if alpha_streams:
-            try:
-                initial_alpha = float(alpha_streams[current_alpha_idx].alpha)
-            except Exception:
-                initial_alpha = 0.0
         try:
-            env.set_overlay_box_lines(
-                [
-                    f"TIMER  {_format_clock(initial_time_seconds)}",
-                    f"ALPHAx10  {initial_alpha * 10.0:0.1f}",
-                    f"LIVES  {lives_total}/{lives_total}",
-                ]
-            )
+            env.set_overlay_box_lines(overlay_lines(life_start_remaining))
         except Exception:
             pass
 
@@ -2224,33 +2622,43 @@ def run_survival_time_trial(
         mode_info = " (Infinite Runner)" if infinite_mode else ""
         print(f"  Mario RL - Time Trial Survival{mode_info}")
         print("  Controls: <-/->/A/D move, down/S crouch/pipe, Z/Space jump, X/Shift/Ctrl run")
-        print("  Objective: survive as long as possible before the clock reaches zero")
+        if levels:
+            print(f"  Objective: clear {', '.join(level.name for level in levels)}")
+        else:
+            print("  Objective: survive as long as possible before the clock reaches zero")
         print("=" * 50)
 
-        ordered_entry_rows = _sorted_ranking_entries(ranking_entries)
-        ranked_lines = [
-            f"#{idx} {row.get('player', 'unknown')} {float(row.get('survived_seconds', 0.0) or 0.0):.1f}s"
-            for idx, row in enumerate(ordered_entry_rows[:5], start=1)
-        ] or ["No runs logged yet"]
-        start_hold = _intermission_wait(
-            env=env,
+        if levels:
+            start_summary = [
+                f"{len(levels)} level(s): {', '.join(level.name for level in levels[:5])}"
+                + (", ..." if len(levels) > 5 else ""),
+                f"Clear them with {lives_total} lives and a shared timer",
+                "Ranking: levels cleared, then distance, then time",
+            ]
+        else:
+            start_summary = [f"Objective: survive with {lives_total} lives and a shared timer"]
+            if infinite_mode:
+                start_summary += [
+                    f"Warm-up: +{warmup_bonus:.0f}s earned (best combo x{warmup.best_combo}), "
+                    f"clock starts at {_format_clock(life_start_remaining)}",
+                    f"Blue pipes add +{bonus_time_blue_pipe_seconds:.0f}s when available",
+                    "Dying keeps the difficulty: only the pipes change it",
+                ]
+        start_hold = hold(
             title="Ready to Run",
-            summary_lines=[
-                f"Objective: survive with {lives_total} lives and a shared timer",
-                f"Blue pipes add +{bonus_time_blue_pipe_seconds:.0f}s when available",
-                "Unplayed nearby preview worlds are recycled on retries when possible",
-            ],
-            ranking_lines=ranked_lines,
-            timer_deadline=time.monotonic() + 3600.0,
-            fps=fps,
-            hint_text="ENTER/SPACE: start   R: restart run   Q/ESC: quit",
+            summary_lines=start_summary,
+            ranking_lines=board_lines,
             editable_label="PLAYER NAME",
             initial_text=current_player_name,
             primary_label="PLAY",
-            secondary_label="RESTART",
+            secondary_label="RESTART" if infinite_mode else "",
+            show_controls=True,
         )
         current_player_name = str(start_hold.text or current_player_name).strip() or "human_player"
         _rename_lane_agent_names(alpha_streams, current_player_name)
+        if infinite_mode:
+            # Time earned in the warm-up is not spent on this menu.
+            timer_deadline = time.monotonic() + life_start_remaining
         if start_hold.action == "restart":
             restart_requested = True
             run_end_reason = "restart"
@@ -2260,6 +2668,7 @@ def run_survival_time_trial(
             running = False
         else:
             running = True
+            play_music(GAMEPLAY)
 
         episode = 1
         total_steps = 0
@@ -2282,35 +2691,19 @@ def run_survival_time_trial(
                 elif event.type == pygame.KEYDOWN and event.key in (pygame.K_q, pygame.K_ESCAPE):
                     run_end_reason = "quit"
                     running = False
+                elif event.type == pygame.KEYDOWN and event.key == pygame.K_F3:
+                    _toggle_debug(env)
 
             if not running:
                 break
 
-            if hasattr(pygame, "key"):
-                keys = pygame.key.get_pressed()
-            else:
-                keys = None
-            actions = (
-                {
-                    "right": keys[pygame.K_RIGHT] or keys[pygame.K_d],
-                    "left": keys[pygame.K_LEFT] or keys[pygame.K_a],
-                    "down": keys[pygame.K_DOWN] or keys[pygame.K_s],
-                    "jump": keys[pygame.K_z] or keys[pygame.K_SPACE],
-                    "run": (
-                        keys[pygame.K_x] or keys[pygame.K_LSHIFT]
-                        or keys[pygame.K_RSHIFT] or keys[pygame.K_LCTRL]
-                        or keys[pygame.K_RCTRL]
-                    ),
-                }
-                if keys is not None
-                else {"right": False, "left": False, "down": False, "jump": False, "run": False}
-            )
-
+            actions = _keyboard_actions(pygame)
             action_idx = _actions_to_idx(actions)
             obs, reward, done, trunc, info = env.step_with_actions(actions)
             tracker.record(action_idx, reward, info)
             reward_total += float(reward)
             life_reward += float(reward)
+            progress_px = max(progress_px, float(info.get("mario_x", 0.0) or 0.0))
             total_steps += 1
 
             current_coins = int(info.get("coins", last_coins))
@@ -2340,6 +2733,7 @@ def run_survival_time_trial(
                 pipe_cooldown -= 1
 
             if pipe_cooldown == 0 and info.get("pipe_entry") in ("red", "blue"):
+                travel_started = time.monotonic()
                 try:
                     pipe_color = str(info.get("pipe_entry", ""))
                     transported, current_alpha_idx = _transport_via_pipe(
@@ -2347,6 +2741,7 @@ def run_survival_time_trial(
                         alpha_streams,
                         current_alpha_idx,
                         pipe_color,
+                        fps=fps,
                         rare_pipe_replace_rate=rare_pipe_replace_rate,
                         rare_pipe_blue_share=rare_pipe_blue_share,
                         rare_pipe_rng=rare_pipe_rng,
@@ -2355,15 +2750,6 @@ def run_survival_time_trial(
                     )
                     if transported:
                         pipe_cooldown = max(18, fps // 3)
-                        _prime_preview_lanes(
-                            alpha_streams=alpha_streams,
-                            current_idx=current_alpha_idx,
-                            rare_pipe_replace_rate=rare_pipe_replace_rate,
-                            rare_pipe_blue_share=rare_pipe_blue_share,
-                            rare_pipe_rng=rare_pipe_rng,
-                            rare_pipe_state=rare_pipe_state,
-                            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-                        )
                         if pipe_color == "blue":
                             timer_deadline += bonus_time_blue_pipe_seconds
                             bonus_time_total += bonus_time_blue_pipe_seconds
@@ -2373,6 +2759,9 @@ def run_survival_time_trial(
                         obs = env.render() if env.render_mode == "rgb_array" else obs
                 except RuntimeError as e:
                     print(f"  Pipe transport failed: {e}")
+                finally:
+                    # The clock stands still inside the pipe.
+                    timer_deadline += time.monotonic() - travel_started
 
             if infinite_mode:
                 if alpha_streams:
@@ -2381,9 +2770,20 @@ def run_survival_time_trial(
                         current_idx=current_alpha_idx,
                         prefetch_levels=prefetch_levels,
                     )
+                    _prime_preview_lanes(
+                        alpha_streams=alpha_streams,
+                        current_idx=current_alpha_idx,
+                        rare_pipe_replace_rate=rare_pipe_replace_rate,
+                        rare_pipe_blue_share=rare_pipe_blue_share,
+                        rare_pipe_rng=rare_pipe_rng,
+                        rare_pipe_state=rare_pipe_state,
+                        rare_pipe_guarantee_window=rare_pipe_guarantee_window,
+                    )
                 mario_col = int(env._gs.mario.cx // TILE_SIZE)
                 remaining_tiles = env._gs.tilemap.width - mario_col
-                if remaining_tiles <= max(4, append_trigger_tiles):
+                if _append_is_due(
+                    alpha_streams, current_alpha_idx, remaining_tiles, append_trigger_tiles
+                ):
                     try:
                         if not alpha_streams:
                             raise RuntimeError("alpha streams not initialized")
@@ -2409,19 +2809,9 @@ def run_survival_time_trial(
             remaining = max(0.0, timer_deadline - time.monotonic())
             env.set_hud_extra_line("")
 
-            current_alpha = 0.0
-            if alpha_streams:
-                try:
-                    current_alpha = float(alpha_streams[current_alpha_idx].alpha)
-                except Exception:
-                    current_alpha = 0.0
-            overlay_lines = [
-                f"TIMER  {_format_clock(remaining)}",
-                f"ALPHAx10  {current_alpha * 10.0:0.1f}",
-                f"LIVES  {max(0, lives_total - lives_used)}/{lives_total}",
-            ]
             try:
-                env.set_overlay_box_lines(overlay_lines)
+                env.set_overlay_box_lines(overlay_lines(remaining))
+                env.set_overlay_alert(remaining <= _LOW_TIME_SECONDS)
             except Exception:
                 pass
 
@@ -2429,7 +2819,12 @@ def run_survival_time_trial(
                 ep_rec = tracker.end_episode(info)
                 status = "WON" if ep_rec.won else ("TRUNCATED" if trunc else "DIED")
                 append_life(reason=status.lower(), status=status)
-                lives_used += 1
+                advanced = bool(levels and ep_rec.won)
+                if advanced:
+                    levels_cleared += 1
+                    progress_px = 0.0
+                else:
+                    lives_used += 1
                 lives_left = max(0, lives_total - lives_used)
 
                 remaining = max(0.0, timer_deadline - time.monotonic())
@@ -2438,6 +2833,9 @@ def run_survival_time_trial(
                     f"| reward={life_reward:.1f} | bonus=+{bonus_time_total:.1f}s | lives_left={lives_left}"
                 )
 
+                if advanced and levels_cleared == len(levels):
+                    run_end_reason = "completed"
+                    break
                 if remaining <= 0.0:
                     run_end_reason = "timeout"
                     break
@@ -2445,22 +2843,25 @@ def run_survival_time_trial(
                     run_end_reason = "lives_exhausted"
                     break
 
-                hold_result = _intermission_wait(
-                    env=env,
-                    title="Retry Ready",
+                if advanced:
+                    level_idx += 1
+                    next_line = f"Next level: {levels[level_idx].name} ({level_idx + 1}/{len(levels)})"
+                else:
+                    next_line = f"Next life: {lives_used + 1}/{lives_total}"
+                hold_result = hold(
+                    title="Level Cleared" if advanced else "Retry Ready",
                     summary_lines=[
-                        f"Next life: {lives_used + 1}/{lives_total}",
-                        f"Time left: {_format_clock(remaining)}",
+                        next_line,
+                        # Without levels the clock keeps running, so it is shown live.
+                        *([f"Time left: {_format_clock(remaining)}"] if levels else []),
+                        f"Coins: {life_coins}",
+                        f"Kills: {life_kills}",
+                        f"Bonus time: +{life_bonus:.0f}s",
                         f"Last life reward: {life_reward:.1f}",
                     ],
-                    ranking_lines=[
-                        f"#{idx} {row.get('player', 'unknown')} {float(row.get('survived_seconds', 0.0) or 0.0):.1f}s"
-                        for idx, row in enumerate(_sorted_ranking_entries(ranking_entries)[:5], start=1)
-                    ] or ["No runs logged yet"],
-                    timer_deadline=time.monotonic() + 3600.0,
-                    fps=fps,
-                    hint_text="ENTER/SPACE: next try   R: restart run   Q/ESC: quit",
-                    primary_label="NEXT TRY",
+                    ranking_lines=board_lines,
+                    clock_deadline=None if levels else timer_deadline,
+                    primary_label="NEXT LEVEL" if advanced else "NEXT TRY",
                     secondary_label="RESTART",
                 )
                 if hold_result.action == "restart":
@@ -2471,25 +2872,11 @@ def run_survival_time_trial(
                     run_end_reason = "quit"
                     break
 
-                restarted_from_preview = False
-                if infinite_mode:
-                    restarted_from_preview, current_alpha_idx = _load_recycled_retry_preview(
-                        env=env,
-                        alpha_streams=alpha_streams,
-                        current_alpha_idx=current_alpha_idx,
-                    )
-                    if restarted_from_preview:
-                        obs = env._make_obs()
-                        _prime_preview_lanes(
-                            alpha_streams=alpha_streams,
-                            current_idx=current_alpha_idx,
-                            rare_pipe_replace_rate=rare_pipe_replace_rate,
-                            rare_pipe_blue_share=rare_pipe_blue_share,
-                            rare_pipe_rng=rare_pipe_rng,
-                            rare_pipe_state=rare_pipe_state,
-                            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-                        )
-                if not restarted_from_preview:
+                if advanced:
+                    obs, _ = env.reset(map_path=levels[level_idx].path)
+                    env.level_id = levels[level_idx].level_id
+                else:
+                    # The same world again: only the pipes change the difficulty.
                     obs, _ = env.reset()
                 tracker.new_episode()
                 episode += 1
@@ -2513,41 +2900,16 @@ def run_survival_time_trial(
         if not life_finalized and (run_end_reason in ("quit", "timeout") or total_steps > 0):
             append_life(reason=run_end_reason, status=run_end_reason.upper())
 
+        loop_finished = True
     finally:
-        if run_end_reason == "lives_exhausted":
-            try:
-                candidate = make_entry()
-                rank, total, ordered = _build_rank_preview(ranking_entries, candidate)
-                summary_lines = [
-                    f"Try complete: used {lives_used}/{lives_total} lives",
-                    f"Survived: {candidate['survived_seconds']:.1f}s",
-                    f"Bonus time: +{bonus_time_total:.1f}s",
-                    f"Coins/Kills/Pipes: {coins_total}/{kills_total}/{rare_pipe_uses_total}",
-                    f"Projected rank: #{rank}/{total}",
-                ]
-                ranking_lines = []
-                for idx, row in enumerate(ordered[:5], start=1):
-                    ranking_lines.append(
-                        f"#{idx} {row.get('player', 'unknown')} survive={float(row.get('survived_seconds', 0.0)):.1f}s"
-                    )
-                _intermission_wait(
-                    env=env,
-                    title="Try Complete",
-                    summary_lines=summary_lines,
-                    ranking_lines=ranking_lines,
-                    timer_deadline=time.monotonic() + 3600.0,
-                    fps=fps,
-                    hint_text="ENTER/SPACE: finish   R: restart run   Q/ESC: quit",
-                    primary_label="CONTINUE",
-                    secondary_label="RESTART",
-                )
-            except Exception:
-                pass
-
-        env.close()
+        # The window stays open for the Game Over screen of a run that ended normally.
+        if not loop_finished or run_end_reason in ("restart", "quit"):
+            env.close()
         if alpha_streams:
             for alpha_stream in alpha_streams:
                 alpha_stream.stream.close()
+        if api_client is not None:
+            api_client.close()
 
     if restart_requested:
         registry.record_run_complete(
@@ -2557,50 +2919,35 @@ def run_survival_time_trial(
             case_id=case_id,
             metrics={"outcome": "restarted"},
         )
-        return run_survival_time_trial(
-            map_path=map_path,
-            fps=fps,
-            infinite_mode=infinite_mode,
-            api_base_url=api_base_url,
-            instance_id=instance_id,
+        return run_survival_time_trial(**{**call_args, "agent_name": current_player_name})
+
+    if start_hold.action == "quit":
+        # Nothing was played, so there is nothing to rank.
+        registry.record_run_complete(
             agent_name=current_player_name,
+            mode="human_play",
+            run_id=run_id,
             case_id=case_id,
-            pool_request_payload=pool_request_payload,
-            alpha_schedule=alpha_schedule,
-            alpha_full_interval=alpha_full_interval,
-            pipe_alpha_step=pipe_alpha_step,
-            alpha_window_size=alpha_window_size,
-            prefetch_levels=prefetch_levels,
-            append_trigger_tiles=append_trigger_tiles,
-            rare_pipe_replace_rate=rare_pipe_replace_rate,
-            rare_pipe_blue_share=rare_pipe_blue_share,
-            rare_pipe_seed=rare_pipe_seed,
-            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-            initial_time_seconds=initial_time_seconds,
-            lives_total=lives_total,
-            bonus_time_coin_seconds=bonus_time_coin_seconds,
-            bonus_time_kill_seconds=bonus_time_kill_seconds,
-            bonus_time_blue_pipe_seconds=bonus_time_blue_pipe_seconds,
-            ranking_path=ranking_path,
+            metrics={"outcome": "quit_before_start"},
         )
+        return
 
     final_entry = make_entry()
     final_entry["tries"] = list(tries)
-    previous_rank = _rank_position(ranking_entries, current_player_name)
+    previous_entries = _board_entries(ranking_entries, board)
+    previous_rank = _rank_position(previous_entries, current_player_name) if previous_entries else None
     ranking_entries.append(final_entry)
-    ordered = _sorted_ranking_entries(ranking_entries)
-    rank = 1
-    for idx, row in enumerate(ordered, start=1):
-        if row is final_entry:
-            rank = idx
-            break
+    ordered = _sorted_ranking_entries(_board_entries(ranking_entries, board))
+    rank = next(idx for idx, row in enumerate(ordered, start=1) if row is final_entry)
 
-    _save_time_trial_ranking(ranking_file, ordered)
-    tracker.save_csv("metrics_human.csv")
-    tracker.save_replay("replay_human_last.json")
+    _save_time_trial_ranking(ranking_file, ranking_entries)
+    metrics_file = _human_record_path("metrics_human.csv", ranking_file)
+    replay_file = _human_record_path("replay_human_last.json", ranking_file)
+    tracker.save_csv(metrics_file)
+    tracker.save_replay(replay_file)
     registry.register(
         artifact_kind="metrics_csv",
-        artifact_path="metrics_human.csv",
+        artifact_path=metrics_file,
         case_id=case_id,
         run_id=run_id,
         agent_name=current_player_name,
@@ -2608,7 +2955,7 @@ def run_survival_time_trial(
     )
     registry.register(
         artifact_kind="replay",
-        artifact_path="replay_human_last.json",
+        artifact_path=replay_file,
         case_id=case_id,
         run_id=run_id,
         agent_name=current_player_name,
@@ -2645,80 +2992,23 @@ def run_survival_time_trial(
         f"Remaining: {final_entry['remaining_seconds']:.1f}s",
         f"Current rank: #{rank}/{len(ordered)}",
     ]
+    if levels:
+        final_summary_lines.insert(1, f"Levels cleared: {levels_cleared}/{len(levels)}")
     if previous_rank not in (None, 0) and previous_rank != rank:
         final_summary_lines.append(rank_change_message)
 
-    ranking_preview = [
-        f"#{idx} {row.get('player', 'unknown')} {float(row.get('survived_seconds', 0.0) or 0.0):.1f}s"
-        for idx, row in enumerate(ordered[:5], start=1)
-    ]
-    final_hold = _intermission_wait(
-        env=env,
-        title="Game Over",
-        summary_lines=final_summary_lines,
-        ranking_lines=ranking_preview,
-        timer_deadline=time.monotonic() + 3600.0,
-        fps=fps,
-        hint_text="ENTER/SPACE: play again   R: restart run   Q/ESC: quit",
-        ranking_title="Ranking",
-        primary_label="PLAY AGAIN",
-        secondary_label="RESTART",
-    )
-
-    if final_hold.action in ("continue", "timeout"):
-        return run_survival_time_trial(
-            map_path=map_path,
-            fps=fps,
-            infinite_mode=infinite_mode,
-            api_base_url=api_base_url,
-            instance_id=instance_id,
-            agent_name=current_player_name,
-            case_id=case_id,
-            pool_request_payload=pool_request_payload,
-            alpha_schedule=alpha_schedule,
-            alpha_full_interval=alpha_full_interval,
-            pipe_alpha_step=pipe_alpha_step,
-            alpha_window_size=alpha_window_size,
-            prefetch_levels=prefetch_levels,
-            append_trigger_tiles=append_trigger_tiles,
-            rare_pipe_replace_rate=rare_pipe_replace_rate,
-            rare_pipe_blue_share=rare_pipe_blue_share,
-            rare_pipe_seed=rare_pipe_seed,
-            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-            initial_time_seconds=initial_time_seconds,
-            lives_total=lives_total,
-            bonus_time_coin_seconds=bonus_time_coin_seconds,
-            bonus_time_kill_seconds=bonus_time_kill_seconds,
-            bonus_time_blue_pipe_seconds=bonus_time_blue_pipe_seconds,
-            ranking_path=ranking_path,
+    if run_end_reason != "quit":
+        final_hold = hold(
+            title="Game Over" if run_end_reason != "completed" else "All Levels Cleared",
+            summary_lines=final_summary_lines,
+            ranking_lines=_ranking_lines(ordered),
+            highlight_rank=rank,
+            primary_label="PLAY AGAIN",
+            secondary_label="",
         )
-    if final_hold.action == "restart":
-        return run_survival_time_trial(
-            map_path=map_path,
-            fps=fps,
-            infinite_mode=infinite_mode,
-            api_base_url=api_base_url,
-            instance_id=instance_id,
-            agent_name=current_player_name,
-            case_id=case_id,
-            pool_request_payload=pool_request_payload,
-            alpha_schedule=alpha_schedule,
-            alpha_full_interval=alpha_full_interval,
-            pipe_alpha_step=pipe_alpha_step,
-            alpha_window_size=alpha_window_size,
-            prefetch_levels=prefetch_levels,
-            append_trigger_tiles=append_trigger_tiles,
-            rare_pipe_replace_rate=rare_pipe_replace_rate,
-            rare_pipe_blue_share=rare_pipe_blue_share,
-            rare_pipe_seed=rare_pipe_seed,
-            rare_pipe_guarantee_window=rare_pipe_guarantee_window,
-            initial_time_seconds=initial_time_seconds,
-            lives_total=lives_total,
-            bonus_time_coin_seconds=bonus_time_coin_seconds,
-            bonus_time_kill_seconds=bonus_time_kill_seconds,
-            bonus_time_blue_pipe_seconds=bonus_time_blue_pipe_seconds,
-            ranking_path=ranking_path,
-        )
+        env.close()
+        if final_hold.action != "quit":
+            return run_survival_time_trial(**{**call_args, "agent_name": current_player_name})
 
     print(f"Run ended: {run_end_reason}")
     print(
@@ -2732,7 +3022,13 @@ def run_survival_time_trial(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Human-playable Mario RL")
-    parser.add_argument("map", nargs="?", help="Path to the .txt tile map (required for standard mode)")
+    parser.add_argument("map", nargs="?", help="Path to a .txt tile map outside the Domains selection")
+    parser.add_argument("--levels", "--level", nargs="+", default=[], metavar="LEVEL",
+                        help="Domains level(s) to play in order, e.g. --levels 1-1 4-2 gen_n-2_A")
+    parser.add_argument("--domain", nargs="+", default=[], metavar="DOMAIN",
+                        help="Play every level of these domains (overworld, underground, athletic, all)")
+    parser.add_argument("--list-levels", action="store_true",
+                        help="List the Domains levels and exit")
     parser.add_argument("--fps", type=int, default=FPS, help="FPS (default: %(default)s)")
     parser.add_argument(
         "--objective",
@@ -2854,8 +3150,11 @@ def main() -> None:
     )
     parser.add_argument("--prefetch-levels", type=int, default=3,
                         help="How many chunks to prefetch and keep buffered (default: %(default)s)")
-    parser.add_argument("--append-trigger-tiles", type=int, default=16,
-                        help="Append next chunk when <= N tiles remain ahead (default: %(default)s)")
+    parser.add_argument("--examples-per-world", type=int, default=5,
+                        help="Original levels each difficulty is generated from, the first ones of the "
+                             "game for easy worlds and the last ones for hard worlds; 0 uses all of them (default: %(default)s)")
+    parser.add_argument("--append-trigger-tiles", type=int, default=30,
+                        help="Append next chunk when <= N tiles remain ahead, at least 22 (default: %(default)s)")
     parser.add_argument(
         "--rare-pipe-rate",
         type=float,
@@ -2882,9 +3181,27 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.list_levels:
+        for level in _domain_levels():
+            print(f"{level.domain:<12} {level.name}")
+        return
+    if sum((bool(args.map), bool(args.levels or args.domain), args.infinite)) > 1:
+        parser.error("choose only one of: a map path, --levels/--domain, --infinite")
+    try:
+        levels = _resolve_levels(args.levels, args.domain)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     is_survive_mode = str(args.objective).strip().lower() == "survive"
     if is_survive_mode and (args.log_schema or args.save_trajectories):
         parser.error("structured logging and trajectory sidecars currently support freeplay mode")
+
+    if not (args.infinite or args.map or levels):
+        picked = _select_levels_ui(_domain_levels())
+        if picked is None:
+            return
+        levels = picked
+        args.infinite = not picked
 
     if args.infinite:
         alphas = None
@@ -2892,6 +3209,7 @@ def main() -> None:
             alphas = [float(value) for value in str(args.alphas).split(",") if value.strip()]
         pool_request_payload = {
             "example_code": ['1-1','1-2','1-3','2-1','3-1','3-3','4-1','4-2','5-1','5-3','6-1','6-2','6-3','7-1','8-1'],
+            "examples_per_world": max(0, args.examples_per_world),
             "Level_Len": args.level_len,
             "module": args.level_len,
             "batch_size": args.batch_size,
@@ -2952,12 +3270,10 @@ def main() -> None:
                 save_trajectories=args.save_trajectories,
             )
     else:
-        if not args.map:
-            print("Error: map argument is required for standard mode")
-            sys.exit(1)
         if is_survive_mode:
             run_survival_time_trial(
                 map_path=args.map,
+                levels=levels,
                 infinite_mode=False,
                 api_base_url=args.api_url,
                 instance_id=args.instance_id,
@@ -2974,10 +3290,27 @@ def main() -> None:
             )
         else:
             run(
-                map_path=args.map, case_id=args.case_id, fps=args.fps,
+                map_path=args.map, levels=levels, case_id=args.case_id, fps=args.fps,
                 schema_store_path=args.schema_store if args.log_schema or args.save_trajectories else None,
                 save_trajectories=args.save_trajectories,
             )
+
+
+def _keyboard_actions(pygame: Any) -> Dict[str, bool]:
+    """Read the held keys as the action dict of ``MarioEnv.step_with_actions``."""
+    if not hasattr(pygame, "key"):
+        return {"right": False, "left": False, "down": False, "jump": False, "run": False}
+    keys = pygame.key.get_pressed()
+    return {
+        "right": keys[pygame.K_RIGHT] or keys[pygame.K_d],
+        "left": keys[pygame.K_LEFT] or keys[pygame.K_a],
+        "down": keys[pygame.K_DOWN] or keys[pygame.K_s],
+        "jump": keys[pygame.K_z] or keys[pygame.K_SPACE],
+        "run": (
+            keys[pygame.K_x] or keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+            or keys[pygame.K_LCTRL] or keys[pygame.K_RCTRL]
+        ),
+    }
 
 
 def _actions_to_idx(actions: dict, action_map: Optional[List[dict]] = None) -> int:

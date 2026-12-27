@@ -269,6 +269,16 @@ class MarioEnv(gym.Env):
             return
         self._renderer.set_overlay_box_lines(lines)
 
+    def set_overlay_alert(self, alert: bool) -> None:
+        """Highlight the overlay box, e.g. when the time is running out."""
+        if self._renderer is not None:
+            self._renderer.set_overlay_alert(alert)
+
+    def set_pipe_effect(self, effect: Optional[Tuple[float, float, List[str]]]) -> None:
+        """Set the pipe-travel effect of the displayed frame (see ``Renderer``)."""
+        if self._renderer is not None:
+            self._renderer.set_pipe_effect(effect)
+
     def render(self) -> Optional[np.ndarray]:
         """
         Returns an RGB array when render_mode == 'rgb_array',

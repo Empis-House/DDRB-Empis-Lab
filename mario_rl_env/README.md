@@ -26,6 +26,7 @@ reference for using and extending the Mario environment.
 pip install pygame gymnasium numpy
 
 # Human play from the repository root
+python -m mario_rl_env.run_human --levels 1-1 4-2   # no arguments: level selector
 python -m mario_rl_env.run_human MAP.txt
 
 # AI agent (headless, fast)
@@ -52,6 +53,10 @@ mario_rl_env/
 ├── metrics.py        ← Episode stats tracker, CSV + JSON replay logger
 │
 ├── run_human.py      ← Human-playable entry point (keyboard controls)
+├── pipe_transition.py ← Travel between difficulty worlds through red/blue pipes
+├── example_curriculum.py ← Example levels used to generate each difficulty
+├── warmup.py         ← Warm-up arena played while the infinite mode generates its worlds
+├── background_music.py ← Looping music: warm-up track and gameplay track (credits in music/rights.txt)
 └── run_agent.py      ← Built-in agents + CLI runner + replay analyser
 ```
 

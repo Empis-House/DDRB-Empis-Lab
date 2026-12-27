@@ -13,7 +13,6 @@ services:
       - ./world_generation:/app/world_generation
       - ./mario_rl_env:/app/mario_rl_env
       - ./Super_Mario_Brothers_Maps:/app/Super_Mario_Brothers_Maps
-      - ./history:/app/history
       - ./checkpoints:/app/checkpoints
     environment:
       - PYTHONUNBUFFERED=1

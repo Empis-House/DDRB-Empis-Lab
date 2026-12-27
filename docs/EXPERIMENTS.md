@@ -82,6 +82,13 @@ The report separates fixed-domain and `procedural:` held-out levels and includes
 
 ## 7. Human Play and Diversity
 
+Domains levels (without `--levels` or `--domain` a selector opens):
+
+```bash
+python -m mario_rl_env.run_human --levels 1-1 4-2
+python -m mario_rl_env.run_human --domain underground
+```
+
 Fixed map:
 
 ```bash

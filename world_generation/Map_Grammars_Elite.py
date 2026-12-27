@@ -426,29 +426,18 @@ class Map_Elite:
             if enforced_end_tokens:
                 end_tokens = enforced_end_tokens
 
-        if use_grammar_degree_grid and start_tokens and end_tokens:
+        if not (use_grammar_degree_grid and start_tokens and end_tokens):
             pre_Level = self.__generate_constrained_level(
                 grammar=G,
                 level_len=Level_Len,
                 module=module,
                 game_mode=Game_Mode,
-                start_token=start_tokens[0],
-                allowed_end_tokens=end_tokens,
                 seed=seed,
                 max_attempts=grammar_max_attempts,
             )
+            self.Quest(pre_Level)
         else:
-            pre_Level = self.__generate_constrained_level(
-                grammar=G,
-                level_len=Level_Len,
-                module=module,
-                game_mode=Game_Mode,
-                seed=seed,
-                max_attempts=grammar_max_attempts,
-            )
-        self.Quest(pre_Level)
-
-        if use_grammar_degree_grid and start_tokens and end_tokens:
+            feasible_starts = set()
             per_start_repeats = max(1, int(grammar_bulk_repeats))
             for _ in range(per_start_repeats):
                 for start_token in start_tokens:
@@ -463,10 +452,18 @@ class Map_Elite:
                             seed=None if seed is None else int(seed) + len(start_token),
                             max_attempts=grammar_max_attempts,
                         )
-                        self.Quest(seeded_level)
                     except RuntimeError:
                         # Keep search robust when one start token is too restrictive.
                         continue
+                    feasible_starts.add(start_token)
+                    self.Quest(seeded_level)
+            # Some start tokens can never satisfy the constraints; the epochs below
+            # only revisit the ones that produced a level.
+            start_tokens = [token for token in start_tokens if token in feasible_starts]
+            if not start_tokens:
+                raise RuntimeError(
+                    "Could not generate constrained level from any start grammar token"
+                )
 
 
         #fig = make_subplots(rows=1, cols=batch_size, subplot_titles=[f"Level {i}" for i in range(batch_size)])
@@ -480,16 +477,20 @@ class Map_Elite:
                 for i in range(epochs):
                     if use_grammar_degree_grid and start_tokens and end_tokens:
                         start_token = start_tokens[(i + j) % len(start_tokens)]
-                        pre_Level = self.__generate_constrained_level(
-                            grammar=G,
-                            level_len=Level_Len,
-                            module=module,
-                            game_mode=Game_Mode,
-                            start_token=start_token,
-                            allowed_end_tokens=end_tokens,
-                            seed=None if seed is None else int(seed) + i + (j * max(1, epochs)),
-                            max_attempts=grammar_max_attempts,
-                        )
+                        try:
+                            pre_Level = self.__generate_constrained_level(
+                                grammar=G,
+                                level_len=Level_Len,
+                                module=module,
+                                game_mode=Game_Mode,
+                                start_token=start_token,
+                                allowed_end_tokens=end_tokens,
+                                seed=None if seed is None else int(seed) + i + (j * max(1, epochs)),
+                                max_attempts=grammar_max_attempts,
+                            )
+                        except RuntimeError:
+                            # A missed epoch must not discard the levels already archived.
+                            continue
                         T += 1
                     else:
                         candidate_seed = None if seed is None else int(seed) + i + (j * max(1, epochs))

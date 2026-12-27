@@ -8,6 +8,7 @@ one frame given a dict of pressed actions.
 
 from __future__ import annotations
 import copy
+import math
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -61,6 +62,10 @@ except ImportError:
     )
 
 
+# Pixels per frame that a delayed camera moves on top of Mario's own speed.
+CAMERA_CATCH_UP_SPEED = TILE_SIZE // 6
+
+
 @dataclass
 class StepResult:
     reward: float
@@ -95,6 +100,9 @@ class GameState:
     total_reward: float = field(init=False, default=0.0)
     done: bool = field(init=False, default=False)
     cam_x: int = field(init=False, default=0)
+    # Catch up smoothly after a delay, for maps that grow while they are played.
+    smooth_camera: bool = field(init=False, default=False)
+    _cam_catch_up: float = field(init=False, default=0.0)
 
     # Track furthest x for progress reward
     _max_x: float = field(init=False, default=0.0)
@@ -126,6 +134,7 @@ class GameState:
         self.total_reward = 0.0
         self.done = False
         self.cam_x = 0
+        self._cam_catch_up = 0.0
         self.mario.jump_buffer = 0
         self.mario.coyote_time = 0
         self._max_x = self.mario.x
@@ -576,9 +585,17 @@ class GameState:
     def _advance_camera(self) -> None:
         """Advance the one-way camera once Mario passes its seven-tile anchor."""
         max_cam = max(0, self.tilemap.pixel_width - SCREEN_W)
+        previous = self.cam_x
         if self.mario.x > self.cam_x + 7 * TILE_SIZE:
             target = int(self.mario.x - 7 * TILE_SIZE)
             self.cam_x = max(self.cam_x, min(target, max_cam))
+        if self.smooth_camera:
+            # Mario's own movement is always followed; only the rest is limited.
+            followed = max(0.0, self.mario.x - self._prev_x)
+            self._cam_catch_up = max(0.0, min(
+                self.cam_x - previous - followed, self._cam_catch_up + 1, CAMERA_CATCH_UP_SPEED
+            ))
+            self.cam_x = min(self.cam_x, previous + math.ceil(followed + self._cam_catch_up))
 
     def _register_enemy_kill(self) -> float:
         chain_scores = (100, 200, 400, 500, 800, 1000, 2000, 4000, 5000, 8000)
@@ -688,24 +705,11 @@ class GameState:
 
     def _spawn_piranha_plants(self) -> List[PiranhaPlant]:
         plants: List[PiranhaPlant] = []
-        try:
-            from .constants import PIRANHA_W
-        except ImportError:
-            from constants import PIRANHA_W
         mario_col = int(self.mario.cx // TILE_SIZE)
         for spawn in self.tilemap_source.enemy_entities or ():
             if spawn.kind != 'piranha' or abs(spawn.col - mario_col) <= 3:
                 continue
-            exposed_y = spawn.row * TILE_SIZE
-            hidden_y = (spawn.row + 2) * TILE_SIZE
-            x = spawn.col * TILE_SIZE + (TILE_SIZE - PIRANHA_W) / 2
-            plants.append(PiranhaPlant(
-                x=float(x-(TILE_SIZE/2)),
-                y=float(hidden_y),
-                pipe_col=spawn.col,
-                exposed_y=float(exposed_y),
-                hidden_y=float(hidden_y),
-            ))
+            plants.append(PiranhaPlant.from_spawn(spawn.col, spawn.row))
         return plants
 
     def _damage_mario(self) -> bool:
